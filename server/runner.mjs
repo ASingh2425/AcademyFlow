@@ -18,7 +18,8 @@ const PISTON_API_KEY = process.env.PISTON_API_KEY || ''
 const ALLOW_LOCAL =
   process.env.ALLOW_UNSAFE_LOCAL_EXEC === 'true' && process.env.NODE_ENV !== 'production'
 const MAX_CONCURRENT = Math.max(1, Number(process.env.RUNNER_CONCURRENCY || 8))
-const RUN_TIMEOUT_MS = 5000
+// Must not exceed the Piston server's own limit (PISTON_RUN_TIMEOUT, 3000 ms by default).
+const RUN_TIMEOUT_MS = Math.max(500, Number(process.env.RUN_TIMEOUT_MS || 3000))
 const MAX_OUTPUT_BYTES = 64 * 1024
 
 export const LANGUAGES = {
