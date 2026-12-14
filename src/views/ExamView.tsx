@@ -315,6 +315,14 @@ export function ExamView({ test, session, onUpdateSession, onSubmit }: ExamViewP
                 testCases={currentQ.testCases || []}
                 testId={test.id}
                 questionId={currentQ.id}
+                languages={currentQ.allowedLanguages || []}
+                onLanguageChange={(nextLang) => {
+                  const currentLang = typeof selected === 'object' && selected !== null ? selected.language : (currentQ.allowedLanguages?.[0] || 'python')
+                  const currentCode = typeof selected === 'object' && selected !== null ? selected.code : (currentQ.starterCode?.[currentLang] || '')
+                  const untouched = !currentCode.trim() || currentCode === (currentQ.starterCode?.[currentLang] || '')
+                  // Swap in the new language's starter code unless the student has already written something.
+                  setAnswer({ code: untouched ? (currentQ.starterCode?.[nextLang] || '') : currentCode, language: nextLang })
+                }}
               />
             </div>
           ) : (

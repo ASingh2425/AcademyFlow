@@ -23,9 +23,20 @@ interface CodeEditorProps {
   testCases: TestCase[]
   testId?: string
   questionId?: string
+  languages?: string[]
+  onLanguageChange?: (language: string) => void
 }
 
-export function CodeEditor({ code, language, onChange, testCases, testId, questionId }: CodeEditorProps) {
+const LANGUAGE_LABELS: Record<string, string> = {
+  python: 'Python 3',
+  javascript: 'JavaScript (Node)',
+  typescript: 'TypeScript',
+  cpp: 'C++',
+  c: 'C',
+  java: 'Java',
+}
+
+export function CodeEditor({ code, language, onChange, testCases, testId, questionId, languages = [], onLanguageChange }: CodeEditorProps) {
   const [running, setRunning] = useState(false)
   const [results, setResults] = useState<{ passed: boolean; output: string }[] | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
@@ -85,8 +96,45 @@ export function CodeEditor({ code, language, onChange, testCases, testId, questi
     setRunning(false)
   }
 
+  const runButton = (
+    <button
+      type="button"
+      onClick={handleRunCode}
+      disabled={running || !code.trim()}
+      className="flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-600 disabled:opacity-50"
+    >
+      {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+      {running ? 'Running...' : 'Run Code'}
+    </button>
+  )
+
   return (
     <div className="flex flex-col h-[600px] border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-white dark:bg-slate-900">
+      <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
+        <label className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+          Language
+          <select
+            value={language}
+            disabled={languages.length <= 1 || !onLanguageChange}
+            onChange={(e) => onLanguageChange?.(e.target.value)}
+            className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:opacity-70 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+          >
+            {(languages.length ? languages : [language]).map((lang) => (
+              <option key={lang} value={lang}>{LANGUAGE_LABELS[lang] ?? lang}</option>
+            ))}
+          </select>
+        </label>
+        {publicTestCases.length === 0 && (
+          <div className="flex items-center gap-3">
+            {hiddenStats && (
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                Hidden: {hiddenStats.passed}/{hiddenStats.total} passed
+              </span>
+            )}
+            {runButton}
+          </div>
+        )}
+      </div>
       <div className="flex-1 min-h-[300px] relative">
         {useFallback ? (
           <textarea
@@ -98,7 +146,7 @@ export function CodeEditor({ code, language, onChange, testCases, testId, questi
         ) : (
           <Editor
             height="100%"
-            language={language}
+            language={language === 'cpp' ? 'cpp' : language}
             theme="vs-dark"
             value={code}
             onChange={onChange}
@@ -155,14 +203,7 @@ export function CodeEditor({ code, language, onChange, testCases, testId, questi
                   Hidden Cases: {hiddenStats.passed} / {hiddenStats.total} passed
                 </span>
               )}
-              <button
-                onClick={handleRunCode}
-                disabled={running}
-                className="flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-600 disabled:opacity-50"
-              >
-                {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                {running ? 'Running...' : 'Run Code'}
-              </button>
+              {runButton}
             </div>
           </div>
 

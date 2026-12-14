@@ -34,6 +34,9 @@ export interface Test {
   passMark?: number
   allowMultipleAttempts?: boolean
   enableAIProctoring?: boolean
+  /** Set by the server when questions are withheld (before/during the window). */
+  questionCount?: number
+  totalMarks?: number
 }
 
 export interface ProctorEvent {
@@ -86,6 +89,8 @@ export interface ExamAttempt {
   lastSavedAt: string
   monitoringConsentedAt: string
   status: 'active' | 'submitted'
+  /** Question paper, delivered only with a live attempt. */
+  paper?: Test
 }
 
 export type AppView = 'student' | 'exam' | 'results' | 'admin' | 'builder'

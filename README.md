@@ -24,7 +24,8 @@ In addition to standard MCQs, AcademyFlow supports full-fledged coding tests:
 - **Assessment Builder:** Instructors can add Coding Questions alongside MCQs, configure mark values, and provide detailed problem statements.
 - **In-Browser IDE:** Candidates solve coding challenges using an integrated Monaco Editor (the same engine behind VS Code) with syntax highlighting and auto-completion.
 - **Test Cases:** Instructors can define multiple test cases consisting of STDIN inputs and expected STDOUT outputs. Test cases can be marked as visible (sample cases) or hidden.
-- **Auto-Grading & Parallel Execution:** Submissions are securely executed and evaluated on the backend using the Piston Execution Engine in parallel, ensuring fast and accurate scores against all test cases.
+- **Auto-Grading & Parallel Execution:** Submissions are executed in a sandboxed Piston instance (`PISTON_URL`) and graded against every test case. Student code never runs on the API server itself; see `.env.example`.
+- **Language choice:** Students pick from the languages the instructor allowed for each question.
 
 ## Creator Studio Analytics
 
@@ -79,7 +80,7 @@ Verification codes are sent via SMTP. Copy `.env.example` to `.env` and configur
 
 Shared data (tests, submissions, students) is stored in `server/data.json` so all students and the instructor see the same data when using the same server.
 
-Active attempts are stored alongside tests and submissions. Set `DATA_STORE=local` to force the JSON store for development/testing even when `MONGODB_URI` exists. Production deployments should use MongoDB and must set a non-default `ADMIN_PASSWORD`.
+Active attempts are stored alongside tests and submissions. Set `DATA_STORE=local` to force the JSON store for development/testing even when `MONGODB_URI` exists. Production deployments require MongoDB, SMTP, a non-default `ADMIN_PASSWORD` (12+ chars) and a `TOKEN_SECRET`. See `AUDIT.md` for the security review and roadmap.
 
 ## Browser and deployment requirements
 

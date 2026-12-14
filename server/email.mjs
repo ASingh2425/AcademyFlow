@@ -21,6 +21,10 @@ function getTransporter() {
   return transporter
 }
 
+export function emailConfigured() {
+  return Boolean(getTransporter())
+}
+
 export async function sendVerificationEmail(to, code) {
   const transport = getTransporter()
   const from = process.env.SMTP_FROM || process.env.SMTP_USER || 'noreply@academyflow.local'

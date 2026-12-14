@@ -2,23 +2,26 @@ import express from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
 import helmet from 'helmet'
-import { createHmac, randomInt, timingSafeEqual } from 'crypto'
+import { createHash, createHmac, randomInt, timingSafeEqual } from 'crypto'
 import { connectDB, readData, writeData, generateId } from './store.mjs'
-import { sendVerificationEmail } from './email.mjs'
-import { exec } from 'child_process'
-import { promises as fsPromises } from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-
+import { emailConfigured, sendVerificationEmail } from './email.mjs'
+import { normalizeLanguage, runnerMode, runTestCases, runCode } from './runner.mjs'
 
 dotenv.config()
 
 const app = express()
 const PORT = process.env.API_PORT || 3001
+const IS_PRODUCTION = process.env.NODE_ENV === 'production'
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin1234'
-if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1)
+// Tokens are signed with their own secret, never with the admin password, so
+// leaking one doesn't leak the other and the password can be rotated safely.
+const TOKEN_SECRET =
+  process.env.TOKEN_SECRET || createHash('sha256').update(`academyflow-dev:${ADMIN_PASSWORD}`).digest('hex')
+const OTP_MAX_ATTEMPTS = 5
+const OTP_RESEND_COOLDOWN_MS = 30_000
+const SUBMIT_GRACE_MS = 5_000
+const AUTO_FINALIZE_AFTER_MS = 30_000
+if (IS_PRODUCTION) app.set('trust proxy', 1)
 
 const ALLOWED_ORIGINS = [
   'http://localhost:5173',
@@ -47,40 +50,55 @@ app.get('/api/health', (_req, res) => {
 
 // ─── Rate Limiting ────────────────────────────────────────────────────────────
 
+// Buckets are per route *and* per key. The old limiter shared one bucket of 15
+// requests/min per IP across every auth route, so a whole class on the same
+// campus Wi-Fi (one public IP) would lock each other out at exam start.
 const rateLimitMap = new Map()
-const RATE_LIMIT = 15
-const RATE_WINDOW = 60 * 1000
 let rateLimitRequests = 0
 
-function rateLimit(req, res, next) {
-  const ip = req.ip || req.connection.remoteAddress || 'unknown'
+function hitLimit(bucket, limit, windowMs) {
   const now = Date.now()
   rateLimitRequests++
-  if (rateLimitRequests % 100 === 0) {
-    for (const [key, value] of rateLimitMap) {
-      if (now > value.resetAt) rateLimitMap.delete(key)
-    }
+  if (rateLimitRequests % 500 === 0) {
+    for (const [key, value] of rateLimitMap) if (now > value.resetAt) rateLimitMap.delete(key)
   }
-  let entry = rateLimitMap.get(ip)
+  let entry = rateLimitMap.get(bucket)
   if (!entry || now > entry.resetAt) {
-    entry = { count: 0, resetAt: now + RATE_WINDOW }
-    rateLimitMap.set(ip, entry)
+    entry = { count: 0, resetAt: now + windowMs }
+    rateLimitMap.set(bucket, entry)
   }
   entry.count++
-  if (entry.count > RATE_LIMIT) {
-    res.setHeader('Retry-After', Math.ceil((entry.resetAt - now) / 1000))
-    return res.status(429).json({ error: 'Too many requests. Please wait a minute.' })
-  }
-  next()
+  return entry.count > limit ? Math.ceil((entry.resetAt - now) / 1000) : 0
 }
 
-let mutationQueue = Promise.resolve()
-function serializeMutation(handler) {
+function rateLimit({ name, limit, windowMs = 60_000, key = (req) => req.ip || 'unknown' }) {
   return (req, res, next) => {
-    const operation = mutationQueue.then(() => handler(req, res, next))
-    mutationQueue = operation.catch(() => undefined)
-    return operation.catch(next)
+    const retryAfter = hitLimit(`${name}:${key(req)}`, limit, windowMs)
+    if (retryAfter) {
+      res.setHeader('Retry-After', retryAfter)
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' })
+    }
+    next()
   }
+}
+
+const emailKey = (req) => String(req.body?.email || '').trim().toLowerCase() || req.ip
+const authIpLimit = rateLimit({ name: 'auth-ip', limit: 300 })
+const authEmailLimit = rateLimit({ name: 'auth-email', limit: 10, windowMs: 15 * 60_000, key: emailKey })
+const adminLoginLimit = rateLimit({ name: 'admin-login', limit: 10, windowMs: 15 * 60_000 })
+const executeLimit = rateLimit({ name: 'execute', limit: 20, key: (req) => req.studentId || req.ip })
+
+// Every read-modify-write of the store goes through this one queue. Before,
+// only some routes were serialized, so e.g. a signup racing an autosave could
+// silently overwrite the other's changes (lost update).
+let mutationQueue = Promise.resolve()
+function withLock(fn) {
+  const operation = mutationQueue.then(fn)
+  mutationQueue = operation.catch(() => undefined)
+  return operation
+}
+function serializeMutation(handler) {
+  return (req, res, next) => withLock(() => handler(req, res, next)).catch(next)
 }
 
 // ─── Input Sanitization ───────────────────────────────────────────────────────
@@ -97,7 +115,7 @@ const STUDENT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000
 
 function generateAdminToken() {
   const payload = `adm:${Date.now()}`
-  const sig = createHmac('sha256', ADMIN_PASSWORD).update(payload).digest('hex')
+  const sig = createHmac('sha256', TOKEN_SECRET).update(payload).digest('hex')
   return `${payload}:${sig}`
 }
 
@@ -108,7 +126,7 @@ function verifyAdminToken(token) {
   const timestamp = parseInt(parts[1], 10)
   if (isNaN(timestamp) || timestamp > Date.now() + 60_000 || Date.now() - timestamp > TOKEN_TTL_MS) return false
   const payload = `${parts[0]}:${parts[1]}`
-  const expectedSig = createHmac('sha256', ADMIN_PASSWORD).update(payload).digest('hex')
+  const expectedSig = createHmac('sha256', TOKEN_SECRET).update(payload).digest('hex')
   const actual = Buffer.from(parts[2], 'hex')
   const expected = Buffer.from(expectedSig, 'hex')
   return actual.length === expected.length && timingSafeEqual(actual, expected)
@@ -125,7 +143,7 @@ function requireAdmin(req, res, next) {
 function generateStudentToken(studentId) {
   const timestamp = Date.now()
   const payload = `stu:${studentId}:${timestamp}`
-  const signature = createHmac('sha256', ADMIN_PASSWORD).update(payload).digest('hex')
+  const signature = createHmac('sha256', TOKEN_SECRET).update(payload).digest('hex')
   return `${payload}:${signature}`
 }
 
@@ -138,7 +156,7 @@ function verifyStudentToken(token) {
     return null
   }
   const payload = `${parts[0]}:${parts[1]}:${parts[2]}`
-  const expected = Buffer.from(createHmac('sha256', ADMIN_PASSWORD).update(payload).digest('hex'), 'hex')
+  const expected = Buffer.from(createHmac('sha256', TOKEN_SECRET).update(payload).digest('hex'), 'hex')
   const actual = Buffer.from(parts[3], 'hex')
   return actual.length === expected.length && timingSafeEqual(actual, expected) ? parts[1] : null
 }
@@ -150,9 +168,14 @@ function requireStudent(req, res, next) {
   next()
 }
 
-app.post('/api/admin/login', rateLimit, (req, res) => {
+function safeEqual(a, b) {
+  const digest = (value) => createHash('sha256').update(String(value)).digest()
+  return timingSafeEqual(digest(a), digest(b))
+}
+
+app.post('/api/admin/login', adminLoginLimit, (req, res) => {
   const { password } = req.body
-  if (!password || password !== ADMIN_PASSWORD) {
+  if (typeof password !== 'string' || !password || !safeEqual(password, ADMIN_PASSWORD)) {
     return res.status(401).json({ error: 'Incorrect password.' })
   }
   res.json({ token: generateAdminToken() })
@@ -163,70 +186,6 @@ app.post('/api/admin/logout', (_req, res) => {
 })
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function getFilename(lang) {
-  const l = String(lang || '').toLowerCase()
-  if (l.includes('python')) return 'main.py'
-  if (l.includes('javascript') || l.includes('js')) return 'main.js'
-  if (l.includes('typescript') || l.includes('ts')) return 'main.ts'
-  if (l.includes('c++') || l.includes('cpp')) return 'main.cpp'
-  if (l.includes('java')) return 'Main.java'
-  if (l.includes('c')) return 'main.c'
-  return 'main'
-}
-
-async function executeLocal(language, code, stdin) {
-  const lang = String(language).toLowerCase()
-  let command = ''
-  let extension = ''
-  if (lang.includes('python')) {
-    command = 'python'
-    extension = 'py'
-  } else if (lang.includes('javascript') || lang.includes('js')) {
-    command = 'node'
-    extension = 'js'
-  } else {
-    throw new Error(`Local execution not supported for language: ${language}`)
-  }
-
-  const tempDir = path.join(__dirname, 'temp_runs')
-  await fsPromises.mkdir(tempDir, { recursive: true })
-  const fileName = `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${extension}`
-  const filePath = path.join(tempDir, fileName)
-  await fsPromises.writeFile(filePath, code)
-
-  return new Promise((resolve) => {
-    const fullCommand = `${command} "${filePath}"`
-    const child = exec(fullCommand, { timeout: 8000 }, async (error, stdout, stderr) => {
-      try {
-        await fsPromises.unlink(filePath)
-      } catch {}
-      if (error && error.killed) {
-        return resolve({
-          run: {
-            stdout: '',
-            stderr: 'Execution timed out (limit: 8 seconds)',
-            output: 'Execution timed out (limit: 8 seconds)'
-          }
-        })
-      }
-      const outVal = stdout || ''
-      const errVal = stderr || ''
-      resolve({
-        run: {
-          stdout: outVal,
-          stderr: errVal,
-          output: outVal + errVal
-        }
-      })
-    })
-
-    if (stdin) {
-      child.stdin.write(stdin)
-      child.stdin.end()
-    }
-  })
-}
 
 function generateCode() {
   return String(randomInt(100000, 1000000))
@@ -247,6 +206,24 @@ function publicTest(test) {
         }))
       : [],
   }
+}
+
+// What anyone holding the link may see. Questions stay private until the
+// student has a live attempt (they get the paper from /attempts), and are
+// only published here for review after the window has closed.
+function testForLink(test) {
+  if (Date.now() > new Date(test.scheduledEnd).getTime()) return publicTest(test)
+  const { questions, ...meta } = test
+  return {
+    ...meta,
+    questions: [],
+    questionCount: Array.isArray(questions) ? questions.length : 0,
+    totalMarks: Array.isArray(questions) ? questions.reduce((sum, q) => sum + (q.marks ?? 1), 0) : 0,
+  }
+}
+
+function attemptWithPaper(attempt, test) {
+  return attempt ? { ...attempt, paper: publicTest(test) } : null
 }
 
 function studentSubmission(data, submission) {
@@ -310,13 +287,24 @@ function validatedTest(input) {
       }
     } else {
       // Coding
-      const allowedLanguages = Array.isArray(question?.allowedLanguages) ? question.allowedLanguages.map(l => sanitizeString(l, 50)) : ['python', 'javascript']
-      const starterCode = question?.starterCode && typeof question.starterCode === 'object' ? question.starterCode : {}
-      const testCases = Array.isArray(question?.testCases) ? question.testCases.map(tc => ({
-        input: String(tc.input || ''),
-        expectedOutput: String(tc.expectedOutput || ''),
-        isHidden: Boolean(tc.isHidden)
-      })) : []
+      const requested = Array.isArray(question?.allowedLanguages) ? question.allowedLanguages : []
+      const normalized = [...new Set(requested.map(normalizeLanguage).filter(Boolean))]
+      const allowedLanguages = normalized.length ? normalized : ['python', 'javascript']
+      const starterCode = {}
+      if (question?.starterCode && typeof question.starterCode === 'object') {
+        for (const [lang, source] of Object.entries(question.starterCode)) {
+          const key = normalizeLanguage(lang)
+          if (key && typeof source === 'string') starterCode[key] = source.slice(0, 20000)
+        }
+      }
+      if (!Array.isArray(question?.testCases) || question.testCases.length > 50) {
+        throw new Error(`Question ${index + 1} must have between 0 and 50 test cases.`)
+      }
+      const testCases = question.testCases.map((tc) => ({
+        input: String(tc?.input ?? '').slice(0, 100000),
+        expectedOutput: String(tc?.expectedOutput ?? '').slice(0, 100000),
+        isHidden: Boolean(tc?.isHidden),
+      }))
       return {
         id: sanitizeString(question.id, 100) || generateId('question'),
         type,
@@ -364,8 +352,8 @@ app.get('/api/tests/:id', async (req, res) => {
   const data = await readData()
   const test = data.tests.find((t) => t.id === req.params.id || t.code === req.params.id)
   if (!test) return res.status(404).json({ error: 'Test not found' })
-  // Never expose the answer key before a student submits the assessment.
-  res.json(publicTest(test))
+  // Never expose questions before the attempt starts, or the answer key at all.
+  res.json(testForLink(test))
 })
 
 app.get('/api/tests', requireAdmin, async (_req, res) => {
@@ -373,7 +361,7 @@ app.get('/api/tests', requireAdmin, async (_req, res) => {
   res.json(data.tests)
 })
 
-app.post('/api/tests', requireAdmin, async (req, res) => {
+app.post('/api/tests', requireAdmin, serializeMutation(async (req, res) => {
   const data = await readData()
   let test
   try {
@@ -390,15 +378,15 @@ app.post('/api/tests', requireAdmin, async (req, res) => {
   else data.tests.push(test)
   await writeData(data)
   res.json(test)
-})
+}))
 
-app.delete('/api/tests/:id', requireAdmin, async (req, res) => {
+app.delete('/api/tests/:id', requireAdmin, serializeMutation(async (req, res) => {
   const data = await readData()
   data.tests = data.tests.filter((t) => t.id !== req.params.id)
   data.attempts = data.attempts.filter((attempt) => attempt.testId !== req.params.id)
   await writeData(data)
   res.json({ ok: true })
-})
+}))
 
 // ─── Exam Attempts ────────────────────────────────────────────────────────────
 
@@ -409,7 +397,10 @@ function sanitizeAnswers(answers, test) {
     const question = test.questions[index]
     if (question?.type === 'coding') {
       if (typeof answer === 'object' && answer !== null && typeof answer.code === 'string' && typeof answer.language === 'string') {
-        return { code: sanitizeString(answer.code, 100000), language: sanitizeString(answer.language, 50) }
+        return {
+          code: answer.code.slice(0, 100000),
+          language: normalizeLanguage(answer.language) || sanitizeString(answer.language, 50),
+        }
       }
       return null
     }
@@ -429,12 +420,35 @@ function sanitizeProctorEvents(events) {
     : []
 }
 
+// Proctor log is append-only from the client's point of view. Previously the
+// client's array replaced the server's, so a student could wipe their own
+// flags by sending `proctorEvents: []`.
+const MAX_PROCTOR_EVENTS = 2000
+function mergeProctorEvents(existing, incoming) {
+  const merged = Array.isArray(existing) ? [...existing] : []
+  const seen = new Set(merged.map((event) => `${event.timestamp}|${event.message}`))
+  for (const event of sanitizeProctorEvents(incoming)) {
+    if (merged.length >= MAX_PROCTOR_EVENTS) break
+    const key = `${event.timestamp}|${event.message}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      merged.push(event)
+    }
+  }
+  return merged
+}
+
+function findActiveAttempt(data, testId, studentId) {
+  return data.attempts.find(
+    (item) => item.testId === testId && item.studentId === studentId && item.status === 'active'
+  )
+}
+
 app.get('/api/attempts/:testId', requireStudent, async (req, res) => {
   const data = await readData()
-  const attempt = data.attempts.find(
-    (item) => item.testId === req.params.testId && item.studentId === req.studentId && item.status === 'active'
-  )
-  res.json(attempt || null)
+  const attempt = findActiveAttempt(data, req.params.testId, req.studentId)
+  const test = attempt && data.tests.find((item) => item.id === attempt.testId)
+  res.json(test ? attemptWithPaper(attempt, test) : null)
 })
 
 app.post('/api/attempts/start', requireStudent, serializeMutation(async (req, res) => {
@@ -454,7 +468,7 @@ app.post('/api/attempts/start', requireStudent, serializeMutation(async (req, re
   const existing = data.attempts.find(
     (item) => item.testId === test.id && item.studentId === req.studentId && item.status === 'active'
   )
-  if (existing) return res.json(existing)
+  if (existing) return res.json(attemptWithPaper(existing, test))
 
   const startedAt = now.toISOString()
   const attempt = {
@@ -475,7 +489,7 @@ app.post('/api/attempts/start', requireStudent, serializeMutation(async (req, re
   }
   data.attempts.push(attempt)
   await writeData(data)
-  res.status(201).json(attempt)
+  res.status(201).json(attemptWithPaper(attempt, test))
 }))
 
 app.patch('/api/attempts/:id', requireStudent, serializeMutation(async (req, res) => {
@@ -501,134 +515,196 @@ app.patch('/api/attempts/:id', requireStudent, serializeMutation(async (req, res
   attempt.currentIndex = Number.isInteger(req.body.currentIndex)
     ? Math.max(0, Math.min(req.body.currentIndex, test.questions.length - 1))
     : attempt.currentIndex
-  attempt.proctorEvents = sanitizeProctorEvents(req.body.proctorEvents)
+  attempt.proctorEvents = mergeProctorEvents(attempt.proctorEvents, req.body.proctorEvents)
   attempt.lastSavedAt = new Date().toISOString()
   await writeData(data)
   res.json(attempt)
 }))
 
-app.post('/api/execute', requireStudent, async (req, res) => {
-  const { language, code, stdin, testId, questionId } = req.body
-  if (!language || !code) {
-    return res.status(400).json({ error: 'Language and code are required.' })
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
   }
+}
 
-  // If both testId and questionId are present, run full secure test case suite evaluation
-  if (testId && questionId) {
-    try {
-      const data = await readData()
-      const test = data.tests.find((t) => t.id === testId || t.code === testId)
-      if (!test) return res.status(404).json({ error: 'Test template not found.' })
-      const question = test.questions.find((q) => q.id === questionId)
-      if (!question) return res.status(404).json({ error: 'Question not found.' })
+function sendHttpError(res, next, error) {
+  if (error instanceof HttpError) return res.status(error.status).json({ error: error.message })
+  return next(error)
+}
 
+function questionAllows(question, lang) {
+  const allowed = (question.allowedLanguages?.length ? question.allowedLanguages : ['python', 'javascript'])
+    .map(normalizeLanguage)
+  return allowed.includes(lang)
+}
+
+// ─── Code execution (students, during their own live attempt only) ───────────
+
+app.post('/api/execute', requireStudent, executeLimit, async (req, res, next) => {
+  try {
+    const { language, code, stdin, testId, questionId } = req.body
+    if (typeof code !== 'string' || !code.trim()) throw new HttpError(400, 'Code is required.')
+    if (code.length > 100000) throw new HttpError(413, 'Code is too large.')
+    const lang = normalizeLanguage(language)
+    if (!lang) throw new HttpError(400, `Unsupported language: ${language}`)
+    if (runnerMode() === 'disabled') {
+      throw new HttpError(503, 'Code execution is not configured on this server. Ask your instructor.')
+    }
+
+    const data = await readData()
+    const test = data.tests.find((t) => t.id === testId || t.code === testId)
+    if (!test) throw new HttpError(404, 'Test not found.')
+    // Without this, anyone with a student account could run code on any test at any
+    // time, and probe hidden test cases before the exam even opened.
+    const attempt = findActiveAttempt(data, test.id, req.studentId)
+    if (!attempt || Date.now() > new Date(attempt.expiresAt).getTime()) {
+      throw new HttpError(403, 'Code can only be run during your active attempt.')
+    }
+
+    if (questionId) {
+      const question = test.questions.find((q) => q.id === questionId && q.type === 'coding')
+      if (!question) throw new HttpError(404, 'Question not found.')
+      if (!questionAllows(question, lang)) throw new HttpError(400, `${lang} is not allowed for this question.`)
       const testCases = question.testCases || []
-      const results = await Promise.all(
-        testCases.map(async (tc) => {
-          try {
-            let runResult
-            const pistonUrl = process.env.PISTON_URL || 'https://emkc.org/api/v2/piston/execute'
-            const pistonKey = process.env.PISTON_API_KEY
-            try {
-              const headers = { 'Content-Type': 'application/json' }
-              if (pistonKey) {
-                headers['Authorization'] = pistonKey
-              }
-              const response = await fetch(pistonUrl, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({
-                  language,
-                  version: '*',
-                  files: [{ name: getFilename(language), content: code }],
-                  stdin: tc.input,
-                }),
-              })
-              runResult = await response.json()
-              if (runResult.message && runResult.message.includes('whitelist')) {
-                runResult = await executeLocal(language, code, tc.input)
-              }
-            } catch {
-              runResult = await executeLocal(language, code, tc.input)
-            }
-
-            const output = (runResult.run?.stdout || runResult.run?.output || '').trim()
-            const passed = output === tc.expectedOutput.trim()
-            return {
-              passed,
-              output: tc.isHidden ? null : output,
-              isHidden: tc.isHidden,
-            }
-          } catch (e) {
-            return {
-              passed: false,
-              output: tc.isHidden ? null : 'Execution error: ' + e.message,
-              isHidden: tc.isHidden,
-            }
-          }
-        })
-      )
-
-      const publicResults = results
-        .filter((r) => !r.isHidden)
-        .map((r) => ({ passed: r.passed, output: r.output }))
-      const hiddenResults = results.filter((r) => r.isHidden)
-      const passedHidden = hiddenResults.filter((r) => r.passed).length
-      const totalHidden = hiddenResults.length
-
+      const results = await runTestCases(lang, code, testCases)
+      const hidden = results.filter((r) => r.isHidden)
+      const passedHidden = hidden.filter((r) => r.passed).length
       const totalPassed = results.filter((r) => r.passed).length
       const maxMarks = question.marks ?? 1
-      const earnedMarks = testCases.length > 0 ? (totalPassed / testCases.length) * maxMarks : 0
-      const roundedMarks = Math.round(earnedMarks * 100) / 100
-
+      const earned = testCases.length ? (totalPassed / testCases.length) * maxMarks : 0
       return res.json({
-        publicResults,
-        hiddenStats: {
-          passed: passedHidden,
-          total: totalHidden,
-          allPassed: passedHidden === totalHidden,
-        },
-        earnedMarks: roundedMarks,
+        publicResults: results.filter((r) => !r.isHidden).map((r) => ({ passed: r.passed, output: r.output })),
+        hiddenStats: { passed: passedHidden, total: hidden.length, allPassed: passedHidden === hidden.length },
+        earnedMarks: Math.round(earned * 100) / 100,
         maxMarks,
       })
-    } catch (err) {
-      return res.status(500).json({ error: 'Test suite evaluation failed: ' + err.message })
     }
-  }
 
-  // Fallback for single STDIN execution
-  const pistonUrl = process.env.PISTON_URL || 'https://emkc.org/api/v2/piston/execute'
-  const pistonKey = process.env.PISTON_API_KEY
-  try {
-    const headers = { 'Content-Type': 'application/json' }
-    if (pistonKey) {
-      headers['Authorization'] = pistonKey
-    }
-    const response = await fetch(pistonUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        language,
-        version: '*',
-        files: [{ name: getFilename(language), content: code }],
-        stdin: stdin || '',
-      }),
-    })
-    const data = await response.json()
-    if (data.message && data.message.includes('whitelist')) {
-      const localResult = await executeLocal(language, code, stdin)
-      return res.json(localResult)
-    }
-    res.json(data)
+    const result = await runCode(lang, code, String(stdin ?? '').slice(0, 100000))
+    res.json({ run: { stdout: result.stdout, stderr: result.stderr, output: result.stdout + result.stderr } })
   } catch (error) {
-    try {
-      const localResult = await executeLocal(language, code, stdin)
-      res.json(localResult)
-    } catch (localErr) {
-      res.status(500).json({ error: 'Code execution failed locally and remotely: ' + localErr.message })
-    }
+    if (!(error instanceof HttpError)) return res.status(502).json({ error: `Code execution failed: ${error.message}` })
+    sendHttpError(res, next, error)
   }
 })
+
+// ─── Grading & submission ─────────────────────────────────────────────────────
+
+async function gradeAnswers(test, answers) {
+  return Promise.all(
+    test.questions.map(async (question, index) => {
+      const answer = answers[index]
+      const marks = question.marks ?? 1
+      if (question.type === 'coding') {
+        const lang = normalizeLanguage(answer?.language)
+        const testCases = question.testCases || []
+        if (!answer || !lang || !questionAllows(question, lang) || !answer.code.trim() || !testCases.length) return 0
+        const results = await runTestCases(lang, answer.code, testCases)
+        const passed = results.filter((r) => r.passed).length
+        return Math.round((passed / testCases.length) * marks * 100) / 100
+      }
+      return answer === question.correctIndex ? marks : 0
+    })
+  )
+}
+
+// Grades OUTSIDE the store lock (coding questions can take many seconds) and
+// then commits under the lock after re-checking state. Before, grading ran
+// inside the global lock, so one coding submission froze autosave and
+// submissions for every other student on the server.
+// `body` is null for server-side auto-finalization of expired attempts.
+async function finalizeAttempt(attemptId, studentId, body) {
+  const snapshot = await readData()
+  const attempt = snapshot.attempts.find((item) => item.id === attemptId)
+  if (!attempt || (studentId && attempt.studentId !== studentId) || (body?.testId && body.testId !== attempt.testId)) {
+    throw new HttpError(400, 'A valid server-issued exam attempt is required.')
+  }
+  if (attempt.status !== 'active') throw new HttpError(409, 'This exam attempt is already closed.')
+  const test = snapshot.tests.find((item) => item.id === attempt.testId)
+  if (!test) throw new HttpError(404, 'Test not found.')
+  const onTime = Boolean(body) && Date.now() <= new Date(attempt.expiresAt).getTime() + SUBMIT_GRACE_MS
+  const answers = sanitizeAnswers(onTime ? body.answers : attempt.answers, test)
+  if (!answers) throw new HttpError(400, 'Answers do not match this test.')
+
+  const grades = await gradeAnswers(test, answers)
+
+  return withLock(async () => {
+    const data = await readData()
+    const live = data.attempts.find((item) => item.id === attemptId)
+    if (!live || live.status !== 'active') throw new HttpError(409, 'This exam attempt is already closed.')
+    const student = data.students.find((item) => item.id === live.studentId)
+    if (!student?.verified) throw new HttpError(401, 'Verified student account required.')
+    if (!test.allowMultipleAttempts && data.submissions.some((s) => s.testId === test.id && s.studentId === student.id)) {
+      throw new HttpError(409, 'You have already attempted this test.')
+    }
+    const now = new Date()
+    let proctorEvents = mergeProctorEvents(live.proctorEvents, body?.proctorEvents)
+    if (!body) {
+      proctorEvents = mergeProctorEvents(proctorEvents, [{
+        timestamp: now.toISOString(),
+        message: 'AUTO-SUBMIT (server): time expired without a submission; graded from last autosave.',
+      }])
+    }
+    const submission = {
+      id: generateId('sub'),
+      testId: test.id,
+      testTitle: test.title,
+      studentId: student.id,
+      candidateName: student.fullName,
+      registrationNumber: student.registrationNumber,
+      email: student.email,
+      answers,
+      correctAnswers: test.questions.map((question) => question.correctIndex ?? null),
+      questionScores: grades,
+      score: Math.round(grades.reduce((a, b) => a + b, 0) * 100) / 100,
+      totalQuestions: test.questions.length,
+      totalMarks: test.questions.reduce((total, question) => total + (question.marks ?? 1), 0),
+      durationSeconds: Math.max(0, Math.min(
+        Math.floor((now.getTime() - new Date(live.startedAt).getTime()) / 1000),
+        Math.floor((new Date(live.expiresAt).getTime() - new Date(live.startedAt).getTime()) / 1000)
+      )),
+      submittedAt: now.toISOString(),
+      proctorEvents,
+      autoSubmitted: !body,
+      active: true,
+    }
+    data.submissions.push(submission)
+    live.status = 'submitted'
+    live.answers = answers
+    live.proctorEvents = proctorEvents
+    live.lastSavedAt = submission.submittedAt
+    await writeData(data)
+    return { data, submission }
+  })
+}
+
+let sweeping = false
+async function finalizeExpiredAttempts() {
+  if (sweeping) return
+  sweeping = true
+  try {
+    const data = await readData()
+    const cutoff = Date.now() - AUTO_FINALIZE_AFTER_MS
+    const expired = data.attempts.filter(
+      (attempt) => attempt.status === 'active' && new Date(attempt.expiresAt).getTime() < cutoff
+    )
+    for (const attempt of expired) {
+      try {
+        await finalizeAttempt(attempt.id, null, null)
+        console.log(`Auto-submitted expired attempt ${attempt.id}`)
+      } catch (error) {
+        if (!(error instanceof HttpError && error.status === 409)) {
+          console.error(`Auto-submit failed for ${attempt.id}:`, error.message)
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Expired-attempt sweep failed:', error.message)
+  } finally {
+    sweeping = false
+  }
+}
 
 // ─── Submissions ──────────────────────────────────────────────────────────────
 
@@ -651,137 +727,26 @@ app.get('/api/submissions/student', requireStudent, async (req, res) => {
   res.json(subs.map((submission) => studentSubmission(data, submission)))
 })
 
-app.post('/api/submissions', requireStudent, serializeMutation(async (req, res) => {
-  const data = await readData()
-  const { testId, studentId, attemptId } = req.body
-  if (studentId !== req.studentId) return res.status(403).json({ error: 'Student identity mismatch.' })
-  const test = data.tests.find((item) => item.id === testId)
-  const student = data.students.find((item) => item.id === studentId)
-  if (!test) return res.status(404).json({ error: 'Test not found.' })
-  if (!student?.verified) return res.status(401).json({ error: 'Verified student account required.' })
-  const attempt = data.attempts.find((item) => item.id === attemptId)
-  if (!attempt || attempt.testId !== test.id || attempt.studentId !== student.id) {
-    return res.status(400).json({ error: 'A valid server-issued exam attempt is required.' })
+app.post('/api/submissions', requireStudent, async (req, res, next) => {
+  try {
+    if (req.body.studentId && req.body.studentId !== req.studentId) {
+      throw new HttpError(403, 'Student identity mismatch.')
+    }
+    const { data, submission } = await finalizeAttempt(String(req.body.attemptId || ''), req.studentId, req.body)
+    res.json(studentSubmission(data, submission))
+  } catch (error) {
+    sendHttpError(res, next, error)
   }
-  if (attempt.status !== 'active') return res.status(409).json({ error: 'This exam attempt is already closed.' })
-  const submittedWithinGrace = Date.now() <= new Date(attempt.expiresAt).getTime() + 5000
-  const answers = sanitizeAnswers(submittedWithinGrace ? req.body.answers : attempt.answers, test)
-  if (!answers) {
-    return res.status(400).json({ error: 'Answers do not match this test.' })
-  }
+})
 
-  const existing = data.submissions.find(
-    (s) => s.testId === testId && s.studentId === studentId
-  )
-  if (!test.allowMultipleAttempts && existing) {
-    return res.status(409).json({ error: 'You have already attempted this test.' })
-  }
-
-  const correctAnswers = test.questions.map((question) => question.correctIndex ?? null)
-  
-  // Grade all questions concurrently (MCQs are instant, Coding questions invoke Piston API test cases in parallel)
-  const questionGrades = await Promise.all(
-    test.questions.map(async (question, index) => {
-      const answer = answers[index]
-      if (question.type === 'coding' && answer && typeof answer === 'object') {
-        if (!Array.isArray(question.testCases) || question.testCases.length === 0) {
-          return 0
-        }
-        try {
-          const results = await Promise.all(
-            question.testCases.map(async (tc) => {
-              try {
-                const pistonUrl = process.env.PISTON_URL || 'https://emkc.org/api/v2/piston/execute'
-                const pistonKey = process.env.PISTON_API_KEY
-                const headers = { 'Content-Type': 'application/json' }
-                if (pistonKey) {
-                  headers['Authorization'] = pistonKey
-                }
-                const res = await fetch(pistonUrl, {
-                  method: 'POST',
-                  headers,
-                  body: JSON.stringify({
-                    language: answer.language,
-                    version: '*',
-                    files: [{ name: getFilename(answer.language), content: answer.code }],
-                    stdin: tc.input,
-                  }),
-                })
-                const out = await res.json()
-                let output = ''
-                if (out.message && out.message.includes('whitelist')) {
-                  const localRes = await executeLocal(answer.language, answer.code, tc.input)
-                  output = (localRes.run?.stdout || localRes.run?.output || '').trim()
-                } else {
-                  output = (out.run?.stdout || out.run?.output || '').trim()
-                }
-                return output === tc.expectedOutput.trim()
-              } catch {
-                try {
-                  const localRes = await executeLocal(answer.language, answer.code, tc.input)
-                  const output = (localRes.run?.stdout || localRes.run?.output || '').trim()
-                  return output === tc.expectedOutput.trim()
-                } catch {
-                  return false
-                }
-              }
-            })
-          )
-          const passedCount = results.filter((r) => r === true).length
-          const maxMarks = question.marks ?? 1
-          const earnedMarks = (passedCount / question.testCases.length) * maxMarks
-          return Math.round(earnedMarks * 100) / 100
-        } catch {
-          return 0
-        }
-      } else {
-        // MCQ
-        return answer === question.correctIndex ? (question.marks ?? 1) : 0
-      }
-    })
-  )
-  const score = questionGrades.reduce((a, b) => a + b, 0)
-  const totalMarks = test.questions.reduce((total, question) => total + (question.marks ?? 1), 0)
-  const durationSeconds = Math.max(0, Math.min(
-    Math.floor((Date.now() - new Date(attempt.startedAt).getTime()) / 1000),
-    Math.floor((new Date(attempt.expiresAt).getTime() - new Date(attempt.startedAt).getTime()) / 1000)
-  ))
-  const proctorEvents = sanitizeProctorEvents(req.body.proctorEvents)
-  const submission = {
-    id: generateId('sub'),
-    testId: test.id,
-    testTitle: test.title,
-    studentId: student.id,
-    candidateName: student.fullName,
-    registrationNumber: student.registrationNumber,
-    email: student.email,
-    answers,
-    correctAnswers,
-    score,
-    totalQuestions: test.questions.length,
-    totalMarks,
-    durationSeconds,
-    submittedAt: new Date().toISOString(),
-    proctorEvents,
-    active: true,
-  }
-  data.submissions.push(submission)
-  attempt.status = 'submitted'
-  attempt.answers = answers
-  attempt.proctorEvents = proctorEvents
-  attempt.lastSavedAt = submission.submittedAt
-  await writeData(data)
-  res.json(studentSubmission(data, submission))
-}))
-
-app.delete('/api/submissions/:id', requireAdmin, async (req, res) => {
+app.delete('/api/submissions/:id', requireAdmin, serializeMutation(async (req, res) => {
   const data = await readData()
   const exists = data.submissions.find((s) => s.id === req.params.id)
   if (!exists) return res.status(404).json({ error: 'Submission not found' })
   data.submissions = data.submissions.filter((s) => s.id !== req.params.id)
   await writeData(data)
   res.json({ ok: true })
-})
+}))
 
 // ─── Students ─────────────────────────────────────────────────────────────────
 
@@ -793,7 +758,7 @@ app.get('/api/students', requireAdmin, async (_req, res) => {
   res.json(safe)
 })
 
-app.patch('/api/students/:id/accommodations', requireAdmin, async (req, res) => {
+app.patch('/api/students/:id/accommodations', requireAdmin, serializeMutation(async (req, res) => {
   const data = await readData()
   const student = data.students.find((item) => item.id === req.params.id)
   if (!student) return res.status(404).json({ error: 'Student not found.' })
@@ -812,9 +777,9 @@ app.patch('/api/students/:id/accommodations', requireAdmin, async (req, res) => 
     createdAt: student.createdAt,
     extraTimeMinutes,
   })
-})
+}))
 
-app.delete('/api/students/:id', requireAdmin, async (req, res) => {
+app.delete('/api/students/:id', requireAdmin, serializeMutation(async (req, res) => {
   const data = await readData()
   const exists = data.students.find((s) => s.id === req.params.id)
   if (!exists) return res.status(404).json({ error: 'Student not found' })
@@ -824,146 +789,196 @@ app.delete('/api/students/:id', requireAdmin, async (req, res) => {
   data.pendingVerifications = data.pendingVerifications.filter((p) => p.studentId !== req.params.id)
   await writeData(data)
   res.json({ ok: true })
-})
+}))
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
+//
+// One-time codes: stored hashed, expire in 15 minutes, max 5 wrong guesses per
+// code, 30s cooldown between sends per email. Codes are only ever returned in
+// the HTTP response outside production (dev convenience); in production the
+// server refuses to send codes at all if SMTP is not configured, instead of
+// silently showing every code to whoever asks.
 
-app.post('/api/auth/signup', rateLimit, async (req, res) => {
-  const fullName = sanitizeString(req.body.fullName, 100)
-  const registrationNumber = sanitizeString(req.body.registrationNumber, 50)
-  const email = sanitizeString(req.body.email, 200)
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
-  if (!fullName || !registrationNumber || !email) {
-    return res.status(400).json({ error: 'Full name, registration number, and email are required.' })
+function hashCode(code) {
+  return createHmac('sha256', TOKEN_SECRET).update(`otp:${code}`).digest('hex')
+}
+
+function ensureEmailAvailable() {
+  if (IS_PRODUCTION && !emailConfigured()) {
+    throw new HttpError(503, 'Email delivery is not configured. Please contact your instructor.')
   }
+}
 
-  const data = await readData()
-  const reg = registrationNumber.trim()
-  const em = email.trim().toLowerCase()
-
-  const regTaken = data.students.find(
-    (s) => s.registrationNumber.toLowerCase() === reg.toLowerCase()
-  )
-  if (regTaken && regTaken.email.toLowerCase() !== em) {
-    return res.status(409).json({ error: 'Registration number already in use.' })
+// Must be called inside withLock.
+function issueCode(data, student, extra = {}) {
+  const email = student.email.toLowerCase()
+  const previous = data.pendingVerifications.find((p) => p.email === email)
+  if (previous?.createdAt && Date.now() - new Date(previous.createdAt).getTime() < OTP_RESEND_COOLDOWN_MS) {
+    throw new HttpError(429, 'A code was just sent. Please wait 30 seconds before requesting another.')
   }
-
-  const emailTaken = data.students.find((s) => s.email.toLowerCase() === em)
-  if (emailTaken && emailTaken.registrationNumber.toLowerCase() !== reg.toLowerCase()) {
-    return res.status(409).json({ error: 'Email already registered with a different registration number.' })
-  }
-
-  let student = findStudent(data, reg, em)
-  if (!student) {
-    student = {
-      id: generateId('student'),
-      fullName,
-      registrationNumber: reg,
-      email: em,
-      verified: false,
-      createdAt: new Date().toISOString(),
-    }
-    data.students.push(student)
-  } else {
-    student.fullName = fullName
-  }
-
   const code = generateCode()
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
-  data.pendingVerifications = data.pendingVerifications.filter((p) => p.email !== em)
-  data.pendingVerifications.push({ email: em, code, expiresAt, studentId: student.id })
-
-  await writeData(data)
-
-  const emailResult = await sendVerificationEmail(em, code)
-  res.json({
-    message: emailResult.sent
-      ? 'Verification code sent to your email.'
-      : 'SMTP not configured — use the code shown below (dev mode).',
+  data.pendingVerifications = data.pendingVerifications.filter((p) => p.email !== email)
+  data.pendingVerifications.push({
+    email,
+    codeHash: hashCode(code),
+    expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+    createdAt: new Date().toISOString(),
+    attempts: 0,
     studentId: student.id,
-    requiresVerification: !student.verified,
-    devCode: emailResult.devCode,
+    ...extra,
   })
-})
+  return code
+}
 
-app.post('/api/auth/verify', rateLimit, async (req, res) => {
-  const email = sanitizeString(req.body.email, 200)
-  const code = sanitizeString(req.body.code, 10)
-
-  if (!email || !code) {
-    return res.status(400).json({ error: 'Email and verification code are required.' })
+async function deliverCode(email, code) {
+  try {
+    const result = await sendVerificationEmail(email, code)
+    return IS_PRODUCTION ? { sent: result.sent } : result
+  } catch (error) {
+    console.error('Email send failed:', error.message)
+    throw new HttpError(502, 'Could not send the verification email. Please try again shortly.')
   }
+}
 
-  const data = await readData()
-  const em = email.trim().toLowerCase()
-  const pending = data.pendingVerifications.find((p) => p.email === em)
+app.post('/api/auth/signup', authIpLimit, authEmailLimit, async (req, res, next) => {
+  try {
+    ensureEmailAvailable()
+    const fullName = sanitizeString(req.body.fullName, 100)
+    const reg = sanitizeString(req.body.registrationNumber, 50)
+    const em = sanitizeString(req.body.email, 200).toLowerCase()
+    if (!fullName || !reg || !em) {
+      throw new HttpError(400, 'Full name, registration number, and email are required.')
+    }
+    if (!EMAIL_RE.test(em)) throw new HttpError(400, 'Please enter a valid email address.')
 
-  if (!pending) return res.status(400).json({ error: 'No pending verification. Please sign up again.' })
-  if (new Date(pending.expiresAt) < new Date()) return res.status(400).json({ error: 'Verification code expired. Request a new one.' })
-  if (pending.code !== code.trim()) return res.status(400).json({ error: 'Invalid verification code.' })
+    const { student, code } = await withLock(async () => {
+      const data = await readData()
+      const regTaken = data.students.find((s) => s.registrationNumber.toLowerCase() === reg.toLowerCase())
+      if (regTaken && regTaken.email.toLowerCase() !== em) {
+        throw new HttpError(409, 'Registration number already in use.')
+      }
+      const emailTaken = data.students.find((s) => s.email.toLowerCase() === em)
+      if (emailTaken && emailTaken.registrationNumber.toLowerCase() !== reg.toLowerCase()) {
+        throw new HttpError(409, 'Email already registered with a different registration number.')
+      }
+      let student = findStudent(data, reg, em)
+      let extra = {}
+      if (!student) {
+        student = {
+          id: generateId('student'),
+          fullName,
+          registrationNumber: reg,
+          email: em,
+          verified: false,
+          createdAt: new Date().toISOString(),
+        }
+        data.students.push(student)
+      } else if (student.fullName !== fullName) {
+        // Don't let an unverified caller rename an existing account; apply on verify.
+        extra = { pendingFullName: fullName }
+      }
+      const code = issueCode(data, student, extra)
+      await writeData(data)
+      return { student, code }
+    })
 
-  const student = data.students.find((s) => s.id === pending.studentId)
-  if (!student) return res.status(404).json({ error: 'Student not found.' })
-
-  student.verified = true
-  data.pendingVerifications = data.pendingVerifications.filter((p) => p.email !== em)
-  await writeData(data)
-
-  res.json({
-    student: {
-      id: student.id,
-      fullName: student.fullName,
-      registrationNumber: student.registrationNumber,
-      email: student.email,
-      verified: true,
-      sessionToken: generateStudentToken(student.id),
-    },
-  })
+    const delivery = await deliverCode(em, code)
+    res.json({
+      message: delivery.sent
+        ? 'Verification code sent to your email.'
+        : 'SMTP not configured — use the code shown below (dev mode).',
+      studentId: student.id,
+      requiresVerification: !student.verified,
+      devCode: delivery.devCode,
+    })
+  } catch (error) {
+    sendHttpError(res, next, error)
+  }
 })
 
-app.post('/api/auth/resend', rateLimit, async (req, res) => {
-  const registrationNumber = sanitizeString(req.body.registrationNumber, 50)
-  const email = sanitizeString(req.body.email, 200)
-  const data = await readData()
-  const student = findStudent(data, registrationNumber, email)
+app.post('/api/auth/verify', authIpLimit, async (req, res, next) => {
+  try {
+    const em = sanitizeString(req.body.email, 200).toLowerCase()
+    const code = sanitizeString(req.body.code, 10)
+    if (!em || !code) throw new HttpError(400, 'Email and verification code are required.')
 
-  if (!student) return res.status(404).json({ error: 'Account not found. Please sign up first.' })
+    const student = await withLock(async () => {
+      const data = await readData()
+      const pending = data.pendingVerifications.find((p) => p.email === em)
+      if (!pending) throw new HttpError(400, 'No pending verification. Please request a new code.')
+      if (new Date(pending.expiresAt) < new Date()) {
+        throw new HttpError(400, 'Verification code expired. Request a new one.')
+      }
+      if ((pending.attempts ?? 0) >= OTP_MAX_ATTEMPTS) {
+        throw new HttpError(429, 'Too many incorrect codes. Please request a new code.')
+      }
+      const expected = pending.codeHash ?? (pending.code ? hashCode(pending.code) : '')
+      if (!safeEqual(hashCode(code), expected)) {
+        pending.attempts = (pending.attempts ?? 0) + 1
+        await writeData(data)
+        const left = OTP_MAX_ATTEMPTS - pending.attempts
+        throw new HttpError(400, left > 0
+          ? `Invalid verification code. ${left} attempt${left === 1 ? '' : 's'} left.`
+          : 'Too many incorrect codes. Please request a new code.')
+      }
+      const student = data.students.find((s) => s.id === pending.studentId)
+      if (!student) throw new HttpError(404, 'Student not found.')
+      student.verified = true
+      if (pending.pendingFullName) student.fullName = pending.pendingFullName
+      data.pendingVerifications = data.pendingVerifications.filter((p) => p.email !== em)
+      await writeData(data)
+      return student
+    })
 
-  const code = generateCode()
-  const em = student.email.toLowerCase()
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
-  data.pendingVerifications = data.pendingVerifications.filter((p) => p.email !== em)
-  data.pendingVerifications.push({ email: em, code, expiresAt, studentId: student.id })
-  await writeData(data)
-
-  const emailResult = await sendVerificationEmail(em, code)
-  res.json({
-    message: emailResult.sent ? 'New code sent.' : 'SMTP not configured — dev code below.',
-    devCode: emailResult.devCode,
-  })
+    res.json({
+      student: {
+        id: student.id,
+        fullName: student.fullName,
+        registrationNumber: student.registrationNumber,
+        email: student.email,
+        verified: true,
+        sessionToken: generateStudentToken(student.id),
+      },
+    })
+  } catch (error) {
+    sendHttpError(res, next, error)
+  }
 })
 
-app.post('/api/auth/login', rateLimit, async (req, res) => {
-  const registrationNumber = sanitizeString(req.body.registrationNumber, 50)
-  const email = sanitizeString(req.body.email, 200)
-  const data = await readData()
-  const student = findStudent(data, registrationNumber, email)
+// Shared by /resend and /login (both just send a fresh code to a known account).
+function sendCodeToExisting(messages) {
+  return async (req, res, next) => {
+    try {
+      ensureEmailAvailable()
+      const reg = sanitizeString(req.body.registrationNumber, 50)
+      const em = sanitizeString(req.body.email, 200)
+      const { student, code } = await withLock(async () => {
+        const data = await readData()
+        const student = reg && em ? findStudent(data, reg, em) : null
+        if (!student) throw new HttpError(404, 'Account not found. Please sign up first.')
+        const code = issueCode(data, student)
+        await writeData(data)
+        return { student, code }
+      })
+      const delivery = await deliverCode(student.email.toLowerCase(), code)
+      res.json({ requiresVerification: true, message: messages(student, delivery), devCode: delivery.devCode })
+    } catch (error) {
+      sendHttpError(res, next, error)
+    }
+  }
+}
 
-  if (!student) return res.status(404).json({ error: 'Account not found. Please sign up first.' })
+app.post('/api/auth/resend', authIpLimit, authEmailLimit, sendCodeToExisting(
+  (_student, delivery) => (delivery.sent ? 'New code sent.' : 'SMTP not configured — dev code below.')
+))
 
-  const code = generateCode()
-  const em = student.email.toLowerCase()
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString()
-  data.pendingVerifications = data.pendingVerifications.filter((pending) => pending.email !== em)
-  data.pendingVerifications.push({ email: em, code, expiresAt, studentId: student.id })
-  await writeData(data)
-  const emailResult = await sendVerificationEmail(em, code)
-  res.json({
-    requiresVerification: true,
-    message: student.verified ? 'A sign-in code has been sent to your email.' : 'Email not verified. A verification code has been sent.',
-    devCode: emailResult.devCode,
-  })
-})
+app.post('/api/auth/login', authIpLimit, authEmailLimit, sendCodeToExisting(
+  (student) => (student.verified
+    ? 'A sign-in code has been sent to your email.'
+    : 'Email not verified. A verification code has been sent.')
+))
 
 app.use((error, _req, res, _next) => {
   console.error('Request failed:', error.message)
@@ -976,14 +991,25 @@ app.use((error, _req, res, _next) => {
 // ─── Start ────────────────────────────────────────────────────────────────────
 
 async function start() {
-  const mongoConnected = await connectDB()
-  if (process.env.NODE_ENV === 'production' && ADMIN_PASSWORD === 'admin1234') {
-    throw new Error('ADMIN_PASSWORD must be changed before starting in production.')
+  if (IS_PRODUCTION) {
+    if (ADMIN_PASSWORD === 'admin1234' || ADMIN_PASSWORD.length < 12) {
+      throw new Error('ADMIN_PASSWORD must be changed (12+ characters) before starting in production.')
+    }
+    if (!process.env.TOKEN_SECRET || process.env.TOKEN_SECRET.length < 32) {
+      throw new Error('TOKEN_SECRET (32+ random characters) is required in production.')
+    }
   }
+  const mongoConnected = await connectDB()
+  if (IS_PRODUCTION && !mongoConnected && process.env.DATA_STORE !== 'local') {
+    throw new Error('MongoDB connection failed in production; refusing to fall back to a local JSON file.')
+  }
+  const sweepEvery = Number(process.env.SWEEP_INTERVAL_MS || 60_000)
+  setInterval(finalizeExpiredAttempts, sweepEvery).unref()
   app.listen(PORT, () => {
     console.log(`AcademyFlow API running on http://localhost:${PORT}`)
     console.log(`Admin password: ${ADMIN_PASSWORD === 'admin1234' ? '⚠️  Using default! Set ADMIN_PASSWORD in .env' : '✓ Custom password set'}`)
     console.log(`Storage: ${mongoConnected ? '✓ MongoDB connected' : '⚠️  Using local data.json'}`)
+    console.log(`Code runner: ${runnerMode()}${runnerMode() === 'disabled' ? ' (set PISTON_URL to enable coding questions)' : ''}`)
   })
 }
 

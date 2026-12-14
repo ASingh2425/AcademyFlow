@@ -1,5 +1,6 @@
 import dotenv from 'dotenv'
 import { MongoClient } from 'mongodb'
+import { randomUUID } from 'crypto'
 
 dotenv.config()
 
@@ -43,12 +44,8 @@ export async function connectDB() {
 }
 
 export async function readData() {
-  if (!db) {
-    console.log('readData: using local data (db not set)')
-    return readLocalData()
-  }
+  if (!db) return readLocalData()
   try {
-    console.log('readData: using MongoDB')
     const doc = await db.collection(COLLECTION).findOne({ _id: 'main' })
     if (!doc) return { ...DEFAULT_DATA }
     return {
@@ -65,12 +62,8 @@ export async function readData() {
 }
 
 export async function writeData(data) {
-  if (!db) {
-    console.log('writeData: using local data (db not set)')
-    return writeLocalData(data)
-  }
+  if (!db) return writeLocalData(data)
   try {
-    console.log('writeData: using MongoDB')
     await db.collection(COLLECTION).replaceOne(
       { _id: 'main' },
       { _id: 'main', ...data },
@@ -114,5 +107,5 @@ function writeLocalData(data) {
 }
 
 export function generateId(prefix) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  return `${prefix}-${randomUUID()}`
 }

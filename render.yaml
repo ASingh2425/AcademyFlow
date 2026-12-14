@@ -11,7 +11,17 @@ services:
       - key: API_PORT
         value: 3001
       - key: ADMIN_PASSWORD
-        sync: false   # Set this manually in the Render dashboard
+        sync: false   # Set this manually in the Render dashboard (12+ chars)
+      - key: TOKEN_SECRET
+        generateValue: true   # Signs session tokens; separate from the admin password
+      - key: MONGODB_URI
+        sync: false   # Required in production
+      - key: ALLOWED_ORIGIN
+        sync: false   # Your Netlify URL
+      - key: PISTON_URL
+        sync: false   # Your sandboxed Piston instance, e.g. https://piston.internal/api/v2/execute
+      - key: PISTON_API_KEY
+        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT
@@ -24,7 +34,3 @@ services:
         sync: false
       - key: SMTP_FROM
         sync: false
-    disk:
-      name: academyflow-data
-      mountPath: /opt/render/project/src/server
-      sizeGB: 1
