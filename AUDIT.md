@@ -28,23 +28,39 @@ Severity scale: **Critical** means an attacker takes over the server or every ex
 
 Regression tests for every item above are in `scripts/smoke-test.mjs` (`npm test`). I confirmed the new tests fail against the old server.
 
+## Round 2: shipping blockers (all done)
+
+| # | Item | What changed |
+|---|------|--------------|
+| 1 | **Storage model** | Separate collections, one document per record, unique indexes, atomic updates. No 16 MB cap and no in-process lock, so several API instances can run. Images moved to an `assets` collection and are uploaded on their own. Migration script for v1 data. |
+| 2 | **Instructor accounts & multi-tenancy** | Email one-time-code accounts (shared admin password removed). Every instructor query is scoped to their own tests. Extra-time accommodations are per instructor and can be granted by email before the exam. |
+| 3 | **Shuffling & pools** | Per-student question order, option order and random question pools. Answers are stored in the original order, so grading and review are unaffected. |
+| 4 | **Server-side proctoring** | Infractions and lockouts are counted on the server and survive reloads. Answers are frozen during a lockout. The 3rd infraction submits on the server. |
+| 5 | **Sessions** | `httpOnly` `SameSite=Lax` cookies plus a required custom header (CSRF). Same-site through a Netlify `/api` proxy. |
+| 7 | **Operations** | GitHub Actions CI: type-check, API tests on local store and real MongoDB, dependency audit, build, real-browser walkthrough. |
+| 8 | **Frontend weight** | Route-level code splitting. Monaco (loaded from a CDN) replaced by bundled CodeMirror 6, which works on mobile and is about 220 KB gzipped, loaded only for coding questions. Face model loads on demand. Self-hosted font. CSP has no third-party hosts. Main bundle down from 156 KB to 88 KB gzipped. |
+
+Bugs found and fixed along the way by the browser walkthrough:
+- The API rejected same-site requests through the proxy (CORS). Production logins would have failed.
+- Answers clicked just before a lockout could be lost. Autosave is now flushed before an infraction and never postponed more than 5 seconds.
+- The lockout "Resume" button was clickable at 0:00 for the first second, so the cooldown could be skipped.
+- With camera proctoring turned off, students were still blocked by camera and face checks.
+- Submit had no retry. It now retries, and the server treats repeated submits of the same attempt as the same submission.
+- Test-save errors (e.g. code already taken) failed silently in the builder.
+
 ## Deploy checklist for this version
 
-1. Set `TOKEN_SECRET` on the API (Render's `generateValue` handles it), and use an `ADMIN_PASSWORD` of 12+ characters.
-2. Set `MONGODB_URI`. Production no longer starts without it.
-3. Configure SMTP. Production no longer shows codes on screen.
-4. For coding questions, self-host Piston (Docker) somewhere the API can reach and set `PISTON_URL`. Without it, MCQ tests work and code runs return a clear 503.
-5. Everyone is logged out once, because tokens now use the new secret.
+1. MongoDB Atlas connection string in `MONGODB_URI` (required).
+2. SMTP settings (required: production never shows codes on screen).
+3. `TOKEN_SECRET` (Render generates it).
+4. Edit the Render URL in the `/api/*` redirect in `netlify.toml`.
+5. Optional: self-hosted Piston for coding questions (`PISTON_URL`).
+6. If upgrading existing data: `MIGRATE_OWNER_EMAIL=you@school.edu node scripts/migrate-to-collections.mjs`.
 
-## Still open: what stands between this and "millions of users"
+## Still open
 
-In priority order:
-
-1. **Storage model (the biggest blocker).** The whole database is one Mongo document that is read and rewritten on every request. Mongo caps a document at 16 MB, and question images are stored inline as base64 (up to 2 MB each), so a handful of tests with images, or a few thousand submissions, will hit the cap and every write will fail. It also forces a single API instance (the lock is in-process). Move to real collections (`tests`, `attempts`, `submissions`, `students`) with indexes and atomic per-document updates. Put images in object storage (S3/R2/Cloudinary).
-2. **Real instructor accounts and multi-tenancy.** Right now there is one shared admin password and every instructor sees every test and student. Add instructor accounts (email + OTP or Google sign-in) and organisations/classes, and scope all queries by owner.
-3. **Question shuffling and question banks.** Every student gets the same questions in the same order, which makes answer-sharing trivial. Add per-student shuffling of questions and options, and random draws from a pool.
-4. **Proctoring is client-side and advisory.** Lockout counts reset on page refresh, and events are self-reported by the browser. Keep it framed as review signals (as the README already says), and move infraction counting and lockouts to the server.
-5. **Session storage.** Student tokens live in `localStorage`, where any XSS can read them. Move them to `httpOnly` `SameSite` cookies.
-6. **Things people love in exam tools:** more question types (multi-select, numeric, short answer), practice mode with instant feedback, per-question analytics for instructors, CSV/Sheets export, partial-credit and manual regrade for code, LMS/Google Classroom integration, mobile-friendly exam view, accessibility (screen reader and keyboard-only, which strict proctoring currently fights), and i18n.
-7. **Operations:** CI (GitHub Actions running `npm ci && npm test && npm run build`), error tracking, structured logs, backups, and a privacy and data-retention policy for proctoring data (India's DPDP Act and GDPR, if you go abroad).
-8. **Frontend weight.** The main bundle is 530 KB. Code-split the admin dashboard and the exam view, and self-host Monaco instead of using the CDN.
+- **Product features (#6 of the original list):** more question types (multi-select, numeric, short answer), practice mode, per-question analytics, CSV/Sheets export, manual regrade for code, LMS / Google Classroom integration, accessibility pass, Hindi and other languages.
+- **Privacy & retention policy** for proctoring data (DPDP Act / GDPR), plus a way for an instructor to delete old exam data in bulk.
+- **Observability:** error tracking (e.g. Sentry), structured logs, Atlas backups.
+- **Rate limits are per API instance** (in memory). Fine for a few instances; move to Redis if you scale out widely.
+- **Code runner capacity:** one Piston box limits how many students can run code at once. Load-test before a large coding exam.

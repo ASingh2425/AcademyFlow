@@ -41,6 +41,7 @@ if (TRUST_PROXY_HOPS > 0) app.set('trust proxy', TRUST_PROXY_HOPS)
 const ALLOWED_ORIGINS = [
   'http://localhost:5173',
   'http://localhost:5174',
+  'http://localhost:4173',
   ...(process.env.ALLOWED_ORIGIN ? process.env.ALLOWED_ORIGIN.split(',').map((origin) => origin.trim()) : []),
 ]
 
@@ -59,10 +60,10 @@ const iso = (ms) => new Date(ms).toISOString()
 app.use(helmet({ contentSecurityPolicy: false, crossOriginResourcePolicy: { policy: 'same-site' } }))
 app.use(
   cors({
-    origin: (origin, cb) => {
-      if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true)
-      cb(new HttpError(403, 'Origin not allowed.'))
-    },
+    // Unknown origins get no CORS headers (so browsers block cross-site reads and
+    // preflighted writes) but are not rejected outright: same-site requests that
+    // arrive through the Netlify /api proxy carry the site's own Origin.
+    origin: (origin, cb) => cb(null, !origin || ALLOWED_ORIGINS.includes(origin)),
     credentials: true,
   })
 )

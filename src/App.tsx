@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AppHeader } from './components/AppHeader'
 import { AdminProvider, useAdmin } from './context/AdminContext'
@@ -7,13 +7,24 @@ import { api, ApiError } from './lib/api'
 import { loadDarkMode, saveDarkMode } from './lib/storage'
 import { generateId } from './lib/storage'
 import type { ExamAttempt, ExamSession, Submission, Test } from './types'
-import { AdminDashboard } from './views/AdminDashboard'
-import { AdminLoginView } from './views/AdminLoginView'
-import { ExamView } from './views/ExamView'
 import { HomeView } from './views/HomeView'
-import { MCQBuilder } from './views/MCQBuilder'
-import { ResultsView } from './views/ResultsView'
 import { StudentTestView } from './views/StudentTestView'
+
+// Split by audience: students never download the Creator Studio, and the exam
+// screen (camera + AI models) loads only when an exam starts.
+const AdminDashboard = lazy(() => import('./views/AdminDashboard').then((m) => ({ default: m.AdminDashboard })))
+const AdminLoginView = lazy(() => import('./views/AdminLoginView').then((m) => ({ default: m.AdminLoginView })))
+const MCQBuilder = lazy(() => import('./views/MCQBuilder').then((m) => ({ default: m.MCQBuilder })))
+const ExamView = lazy(() => import('./views/ExamView').then((m) => ({ default: m.ExamView })))
+const ResultsView = lazy(() => import('./views/ResultsView').then((m) => ({ default: m.ResultsView })))
+
+function PageSpinner() {
+  return (
+    <div className="flex min-h-[50vh] items-center justify-center">
+      <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-500" />
+    </div>
+  )
+}
 
 // ─── Dark mode hook with cross-tab sync ──────────────────────────────────────
 
@@ -315,12 +326,14 @@ export default function App() {
     <BrowserRouter>
       <AdminProvider>
         <StudentProvider>
-          <Routes>
-            <Route path="/" element={<HomeApp />} />
-            <Route path="/admin" element={<AdminApp />} />
-            <Route path="/test/:testId" element={<StudentApp />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <Suspense fallback={<PageSpinner />}>
+            <Routes>
+              <Route path="/" element={<HomeApp />} />
+              <Route path="/admin" element={<AdminApp />} />
+              <Route path="/test/:testId" element={<StudentApp />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </StudentProvider>
       </AdminProvider>
     </BrowserRouter>

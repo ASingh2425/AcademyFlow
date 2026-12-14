@@ -193,6 +193,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
 
       <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)} title="Exam Readiness Check" wide>
         <ExamPreflight
+          requireCamera={test.enableAIProctoring !== false}
           apiBaseUrl={(import.meta.env.VITE_API_URL as string) || '/api'}
           onEnter={async () => {
             const attempt = existingAttempt ?? await api.startAttempt(test.id)

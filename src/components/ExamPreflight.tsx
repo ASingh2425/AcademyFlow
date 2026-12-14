@@ -13,7 +13,6 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { getFaceDetector } from '../lib/visionTasks'
 
 type CheckState = 'pending' | 'running' | 'passed' | 'failed'
 
@@ -27,7 +26,11 @@ interface ReadinessCheck {
 interface ExamPreflightProps {
   apiBaseUrl: string
   onEnter: () => void | Promise<void>
+  /** False when the instructor turned camera proctoring off for this test. */
+  requireCamera?: boolean
 }
+
+const CAMERA_CHECKS = new Set(['secure', 'camera', 'microphone', 'model', 'face'])
 
 const INITIAL_CHECKS: ReadinessCheck[] = [
   { id: 'secure', label: 'Secure browser context', detail: 'Required for protected media access', state: 'pending' },
@@ -48,10 +51,15 @@ function friendlyMediaError(error: unknown): string {
   return error instanceof Error ? error.message : 'Media devices could not be opened.'
 }
 
-export function ExamPreflight({ apiBaseUrl, onEnter }: ExamPreflightProps) {
+export function ExamPreflight({ apiBaseUrl, onEnter, requireCamera = true }: ExamPreflightProps) {
+  // Only ask for what this test actually uses.
+  const initialChecks = useMemo(
+    () => INITIAL_CHECKS.filter((check) => requireCamera || !CAMERA_CHECKS.has(check.id)),
+    [requireCamera]
+  )
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
-  const [checks, setChecks] = useState(INITIAL_CHECKS)
+  const [checks, setChecks] = useState(initialChecks)
   const [running, setRunning] = useState(false)
   const [entering, setEntering] = useState(false)
   const [consented, setConsented] = useState(false)
@@ -73,11 +81,21 @@ export function ExamPreflight({ apiBaseUrl, onEnter }: ExamPreflightProps) {
 
   const runChecks = async () => {
     stopPreview()
-    setChecks(INITIAL_CHECKS)
+    setChecks(initialChecks)
     setError('')
     setRunning(true)
 
     try {
+      if (!requireCamera) {
+        updateCheck('fullscreen', document.fullscreenEnabled ? 'passed' : 'failed', document.fullscreenEnabled
+          ? 'Fullscreen mode is supported'
+          : 'This browser does not permit fullscreen mode')
+        updateCheck('api', 'running', 'Checking server health…')
+        const health = await fetch(`${apiBaseUrl.replace(/\/$/, '')}/health`, { headers: { Accept: 'application/json' } })
+        if (!health.ok) throw new Error(`Exam server returned ${health.status}`)
+        updateCheck('api', 'passed', 'Exam server is online')
+        return
+      }
       const secure = window.isSecureContext && Boolean(navigator.mediaDevices?.getUserMedia)
       updateCheck('secure', secure ? 'passed' : 'failed', secure
         ? 'Secure media APIs are available'
@@ -119,6 +137,8 @@ export function ExamPreflight({ apiBaseUrl, onEnter }: ExamPreflightProps) {
       await video.play()
 
       updateCheck('model', 'running', 'Loading the MediaPipe face detector…')
+      // Loaded on demand so the vision runtime isn't in every page's bundle.
+      const { getFaceDetector } = await import('../lib/visionTasks')
       const detector = await getFaceDetector()
       updateCheck('model', 'passed', 'MediaPipe BlazeFace model loaded')
 
@@ -216,7 +236,7 @@ export function ExamPreflight({ apiBaseUrl, onEnter }: ExamPreflightProps) {
             className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
           />
           <span>
-            I understand that device status and proctor events are stored with my attempt. Camera analysis runs locally; AcademyFlow does not record or upload video frames.
+            I understand that device status and proctor events are stored with my attempt.{requireCamera && ' Camera analysis runs locally; AcademyFlow does not record or upload video frames.'}
           </span>
         </label>
         <button type="button" onClick={runChecks} disabled={running}

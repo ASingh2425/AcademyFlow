@@ -127,6 +127,9 @@ try {
   assert.equal(health.headers.get('x-content-type-options'), 'nosniff')
   assert.equal((await anon('/tests')).status, 401)
   assert.equal((await anon('/auth/logout', { method: 'POST', csrf: false })).status, 403, 'Writes need the CSRF header')
+  const proxied = await anon('/auth/logout', { method: 'POST', headers: { Origin: 'https://my-site.netlify.app' } })
+  assert.equal(proxied.status, 200, 'Same-site requests through the /api proxy must not be rejected by CORS')
+  assert.equal(proxied.headers.get('access-control-allow-origin'), null, 'Unknown origins get no CORS grant')
 
   // ── Instructor accounts & tenancy ───────────────────────────────────────
   const teacherA = browser()

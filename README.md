@@ -5,11 +5,12 @@ Academic MCQ platform with separate instructor and student flows, scheduled test
 ## Assessment Safeguards & Anti-Cheat
 
 - **Identity Verification & Session Integrity:** Students sign in with a one-time email code. Sessions are strictly bound to their attempt and cannot be resumed on another device.
-- **Hardware & Environment Readiness:** A mandatory readiness gate enforces checks on HTTPS, API health, camera, microphone, local MediaPipe face models, and explicit monitoring consent.
+- **Hardware & Environment Readiness:** A readiness gate checks API health, fullscreen support and monitoring consent, plus HTTPS, camera, microphone, the local MediaPipe face model and face visibility when the instructor has camera proctoring on.
+- **Different paper per student:** Optional per-student question shuffling, answer-option shuffling, and random question pools ("each student gets 20 of these 40").
 - **AI Gaze & Face Tracking:** The browser continuously tracks the candidate's face. The assessment requires exactly one face looking at the screen. Looking away or having multiple people in frame triggers an alert.
-- **Object Detection (Phones):** The AI proctor utilizes a vision model (COCO-SSD via MediaPipe) to detect unauthorized devices (e.g., cell phones) in the camera frame.
+- **Object Detection (Phones):** The AI proctor utilizes a vision model (EfficientDet-Lite via MediaPipe) to detect unauthorized devices (e.g., cell phones) in the camera frame.
 - **Audio & Local Voice Transcription:** The system monitors audio levels and uses browser Speech Recognition to transcribe spoken words locally. Speaking aloud or talking logs transcription flags in the proctor trail.
-- **Lockout Cooldown suspensions:** Critical violations (switching tabs, exiting fullscreen, or disconnecting media devices) trigger a **3-minute lockout suspension** covering the test. Candidates must wait out the cooldown before resuming. A **3rd infraction** results in immediate, automatic submission.
+- **Lockout Cooldown suspensions:** Critical violations (switching tabs, exiting fullscreen, or disconnecting media devices) trigger a **3-minute lockout suspension** covering the test. Lockouts are counted and timed by the server, survive page reloads, and freeze the answer sheet server-side. A **3rd infraction** submits the attempt on the server.
 - **Anti-Photography measures:** 
   - An invisible Moiré pattern grid overlay is placed on the screen. If a student tries to photograph their screen, it significantly distorts the image.
   - A dynamic, moving watermark containing the candidate's name overlays the exam view to trace any leaked images.
@@ -22,7 +23,7 @@ Proctor flags are review signals, not automatic proof of misconduct. Instructors
 
 In addition to standard MCQs, AcademyFlow supports full-fledged coding tests:
 - **Assessment Builder:** Instructors can add Coding Questions alongside MCQs, configure mark values, and provide detailed problem statements.
-- **In-Browser IDE:** Candidates solve coding challenges using an integrated Monaco Editor (the same engine behind VS Code) with syntax highlighting and auto-completion.
+- **In-Browser IDE:** Candidates write code in a bundled CodeMirror 6 editor (syntax highlighting, bracket matching, folding). It works on phones and tablets and loads only for coding questions.
 - **Test Cases:** Instructors can define multiple test cases consisting of STDIN inputs and expected STDOUT outputs. Test cases can be marked as visible (sample cases) or hidden.
 - **Auto-Grading & Parallel Execution:** Submissions are executed in a sandboxed Piston instance (`PISTON_URL`) and graded against every test case. Student code never runs on the API server itself; see `.env.example`.
 - **Language choice:** Students pick from the languages the instructor allowed for each question.
@@ -35,11 +36,11 @@ In addition to standard MCQs, AcademyFlow supports full-fledged coding tests:
 
 | URL | Who | Purpose |
 |-----|-----|---------|
-| `/admin` | Instructor only | Create tests, copy share links, view scores |
+| `/admin` | Instructors | Sign in with an emailed code, create tests, share links, review results |
 | `/test/:testId` | Students | Sign up, verify email, take scheduled test |
-| `/` | Students | Landing page — explains they need a test link |
+| `/` | Students | Landing page that explains they need a test link |
 
-Students never see the Creator Dashboard. Instructors use `/admin` directly (bookmark it).
+Each instructor has their own account and sees only their own tests, submissions and students. Set `INSTRUCTOR_SIGNUP=closed` to stop new instructor sign-ups.
 
 ## Quick Start
 
@@ -48,17 +49,16 @@ npm install
 npm run dev
 ```
 
-This starts **both** the API server (`localhost:3001`) and the web app (`localhost:5173`).
+This starts **both** the API server (`localhost:3001`) and the web app (`localhost:5173`). Without SMTP, sign-in codes are shown on screen (dev only).
 
 ### Workflow
 
-1. Open **http://localhost:5173/admin**
-2. Click **New Assessment** — set title, schedule window, questions, time limit
-3. Click **Copy Link** on the published test
-4. Share that link with students (e.g. `http://localhost:5173/test/abc-123`)
-5. Students sign up with registration number + email, verify via code
-6. Students can start only during the scheduled window, once
-7. Both student and instructor can view scores
+1. Open **http://localhost:5173/admin** and sign in with your email (a code is emailed to you)
+2. Click **New Assessment**: set title, schedule, questions, time limit, and optional shuffling/pools
+3. Click **Copy Link** on the published test and share it with students
+4. Students sign up with registration number + email, verify via code
+5. Students can start only during the scheduled window
+6. Abandoned attempts are auto-submitted by the server when time runs out
 
 ## Email Verification
 
@@ -74,20 +74,29 @@ Verification codes are sent via SMTP. Copy `.env.example` to `.env` and configur
 | `npm run dev:web` | Frontend only |
 | `npm run dev:api` | API only |
 | `npm run build` | Production frontend build |
-| `npm test` | Isolated API integration tests (does not touch configured MongoDB or `server/data.json`) |
+| `npm test` | API integration tests on an isolated store (`TEST_MONGODB_URI=… npm test` runs them on MongoDB) |
+| `npm run e2e` | Real-browser walkthrough of the instructor and student flows (run `npm run build` first) |
+
+CI (`.github/workflows/ci.yml`) runs type-checks, the tests on both stores, a dependency audit, the build and the browser walkthrough.
 
 ## Data Storage
 
-Shared data (tests, submissions, students) is stored in `server/data.json` so all students and the instructor see the same data when using the same server.
+Production uses MongoDB with one document per record in separate collections (`instructors`, `students`, `tests`, `attempts`, `submissions`, `otps`, `assets`, `accommodations`), with unique indexes created on startup. Images are stored as separate assets, not inside tests. Without `MONGODB_URI` (development only), the same data lives in `server/data.local.json`.
 
-Active attempts are stored alongside tests and submissions. Set `DATA_STORE=local` to force the JSON store for development/testing even when `MONGODB_URI` exists. Production deployments require MongoDB, SMTP, a non-default `ADMIN_PASSWORD` (12+ chars) and a `TOKEN_SECRET`. See `AUDIT.md` for the security review and roadmap.
+**Upgrading from the old single-document store:** run once with the instructor who should own the existing tests:
 
-## Browser and deployment requirements
+```bash
+MIGRATE_OWNER_EMAIL=you@school.edu node scripts/migrate-to-collections.mjs
+```
 
-- Use HTTPS in production; browsers only expose camera/microphone APIs in a secure context.
-- Set `ALLOWED_ORIGIN` to the exact frontend origin. Multiple origins can be comma-separated.
-- The bundled Netlify configuration supplies CSP, anti-framing, content-type, referrer, and permissions-policy headers.
-- The Render configuration uses `/api/health` for readiness checks.
+The old data is left untouched. `node scripts/check-mongo.mjs` prints collection counts.
+
+## Deploying (Netlify + Render + MongoDB Atlas)
+
+1. **API on Render** (`render.yaml`): set `MONGODB_URI`, SMTP settings, and `PISTON_URL` if you use coding questions. `TOKEN_SECRET` is generated for you. The API refuses to start in production without Mongo or a strong `TOKEN_SECRET`.
+2. **Frontend on Netlify** (`netlify.toml`): edit the `/api/*` redirect to point to your Render URL. The browser only ever talks to your Netlify domain, so session cookies are first-party (`httpOnly`, `SameSite=Lax`).
+3. **Code sandbox:** self-host [Piston](https://github.com/engineer-man/piston) and set `PISTON_URL`. Student code never runs on the API server.
+4. Use HTTPS (browsers only allow camera/microphone on secure pages). Netlify headers set a strict CSP with no third-party scripts, fonts or CDNs.
 
 ## Sharing on a Network
 

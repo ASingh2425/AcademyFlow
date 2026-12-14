@@ -1,6 +1,8 @@
 import { AlertTriangle, ChevronLeft, ChevronRight, Flag, Send, Shield } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { CodeEditor } from '../components/CodeEditor'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+
+// The code editor (Monaco) is only downloaded when a coding question is shown.
+const CodeEditor = lazy(() => import('../components/CodeEditor').then((m) => ({ default: m.CodeEditor })))
 import { Modal } from '../components/Modal'
 import { CameraProctor } from '../components/CameraProctor'
 import { AIProctorMonitor } from '../components/AIProctorMonitor'
@@ -48,18 +50,23 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
     session.lockoutUntil && session.lockoutUntil > Date.now() ? session.lockoutUntil : null
   )
   const lockoutUntilRef = useRef(lockoutUntil)
+  const saveNowRef = useRef<(() => Promise<void>) | null>(null)
   lockoutUntilRef.current = lockoutUntil
   const [lockoutTimeLeft, setLockoutTimeLeft] = useState(0)
 
   useEffect(() => {
     if (!lockoutUntil) return
-    const interval = setInterval(() => {
+    // Tick immediately: waiting a second left "Resume" clickable at 0:00,
+    // which let students skip the cooldown.
+    const tick = () => {
       const left = Math.max(0, Math.ceil((lockoutUntil - Date.now()) / 1000))
       setLockoutTimeLeft(left)
-      if (left <= 0) {
-        clearInterval(interval)
-      }
-    }, 1000)
+      return left
+    }
+    tick()
+    const interval = setInterval(() => {
+      if (tick() <= 0) clearInterval(interval)
+    }, 250)
     return () => clearInterval(interval)
   }, [lockoutUntil])
 
@@ -110,7 +117,10 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
     const provisional = Date.now() + 180 * 1000
     lockoutUntilRef.current = provisional
     setLockoutUntil(provisional)
-    api.reportInfraction(latestSessionRef.current.attemptId, reason)
+    // Save pending answers first: the server freezes the answer sheet during a
+    // lockout, so anything still waiting in the autosave debounce would be lost.
+    Promise.resolve(saveNowRef.current?.())
+      .then(() => api.reportInfraction(latestSessionRef.current.attemptId, reason))
       .then((result) => {
         if (result.autoSubmitted && result.submission) {
           submittedRef.current = true
@@ -151,16 +161,25 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
     return () => clearInterval(id)
   }, [session.expiresAt, submitOnce])
 
+  // Autosave: debounced, but never postponed more than 5s by continuous activity.
+  const lastSavedAtRef = useRef(Date.now())
+  const saveNow = useCallback(() => {
+    if (submittedRef.current) return Promise.resolve()
+    lastSavedAtRef.current = Date.now()
+    setSaveStatus('saving')
+    return api.saveAttempt(latestSessionRef.current)
+      .then(() => setSaveStatus('saved'))
+      .catch(() => setSaveStatus('offline'))
+  }, [])
+  saveNowRef.current = saveNow
+
   useEffect(() => {
     if (submittedRef.current) return
     setSaveStatus('saving')
-    const timeout = window.setTimeout(() => {
-      api.saveAttempt(session)
-        .then(() => setSaveStatus('saved'))
-        .catch(() => setSaveStatus('offline'))
-    }, 750)
+    const overdue = Date.now() - lastSavedAtRef.current > 5000
+    const timeout = window.setTimeout(() => { saveNow() }, overdue ? 0 : 750)
     return () => window.clearTimeout(timeout)
-  }, [session])
+  }, [session, saveNow])
 
   const currentQ = test.questions[session.currentIndex]
   const selected = session.answers[session.currentIndex]
@@ -224,7 +243,7 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
             </p>
             <button
               type="button"
-              disabled={lockoutTimeLeft > 0}
+              disabled={lockoutTimeLeft > 0 || Date.now() < lockoutUntil}
               onClick={() => {
                 setLockoutUntil(null)
                 enterFullscreen()
@@ -314,6 +333,7 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
 
           {currentQ.type === 'coding' ? (
             <div className="mt-8">
+<Suspense fallback={<div className="flex h-[600px] items-center justify-center rounded-xl border border-slate-200 text-sm text-slate-500 dark:border-slate-700">Loading code editor…</div>}>
               <CodeEditor
                 code={typeof selected === 'object' && selected !== null ? selected.code : (currentQ.starterCode?.[currentQ.allowedLanguages?.[0] || 'python'] || '')}
                 language={typeof selected === 'object' && selected !== null ? selected.language : (currentQ.allowedLanguages?.[0] || 'python')}
@@ -333,6 +353,7 @@ export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSub
                   setAnswer({ code: untouched ? (currentQ.starterCode?.[nextLang] || '') : currentCode, language: nextLang })
                 }}
               />
+              </Suspense>
             </div>
           ) : (
             <div className="mt-8 space-y-3">
