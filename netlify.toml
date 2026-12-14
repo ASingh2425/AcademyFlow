@@ -5,6 +5,15 @@
 [build.environment]
   NODE_VERSION = "20"
 
+# API proxy: the browser talks to the API on the same site, so session cookies
+# are first-party (httpOnly, SameSite=Lax) and never blocked as third-party.
+# Replace the host with your Render service URL.
+[[redirects]]
+  from = "/api/*"
+  to = "https://academyflow-om35.onrender.com/api/:splat"
+  status = 200
+  force = true
+
 # SPA routing — redirect all paths to index.html so React Router handles them
 [[redirects]]
   from = "/*"
@@ -14,7 +23,7 @@
 [[headers]]
   for = "/*"
   [headers.values]
-    Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     Permissions-Policy = "camera=(self), microphone=(self), fullscreen=(self), geolocation=()"
     Referrer-Policy = "strict-origin-when-cross-origin"
     X-Content-Type-Options = "nosniff"

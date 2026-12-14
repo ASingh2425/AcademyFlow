@@ -12,6 +12,7 @@ import {
   EyeOff,
   Image as ImageIcon
 } from 'lucide-react'
+import { api } from '../lib/api'
 import { useState } from 'react'
 import type { BuilderQuestion, Test, QuestionType, TestCase } from '../types'
 import { generateId } from '../lib/storage'
@@ -101,7 +102,7 @@ function processImageFile(file: File): Promise<string> {
 
 interface MCQBuilderProps {
   editingTest?: Test
-  onSave: (test: Test) => void
+  onSave: (test: Test) => void | Promise<void>
   onCancel: () => void
 }
 
@@ -123,6 +124,11 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
   const [enableAIProctoring, setEnableAIProctoring] = useState(
     editingTest?.enableAIProctoring !== false
   )
+  const [shuffleQuestions, setShuffleQuestions] = useState(editingTest?.shuffleQuestions ?? false)
+  const [shuffleOptions, setShuffleOptions] = useState(editingTest?.shuffleOptions ?? false)
+  const [questionsPerAttempt, setQuestionsPerAttempt] = useState<number | ''>(editingTest?.questionsPerAttempt ?? '')
+  const [uploading, setUploading] = useState(0)
+  const [uploadError, setUploadError] = useState('')
   const [questions, setQuestions] = useState<BuilderQuestion[]>(
     editingTest
       ? editingTest.questions.map((q) => ({
@@ -173,6 +179,22 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
     )
   }
 
+  // Images are uploaded on their own and the question just stores the URL,
+  // so tests stay small no matter how many images they have.
+  const uploadFile = async (file: File, onUploaded: (url: string) => void) => {
+    setUploading((n) => n + 1)
+    setUploadError('')
+    try {
+      const dataUrl = await processImageFile(file)
+      const { url } = await api.uploadImage(dataUrl)
+      onUploaded(url)
+    } catch (err) {
+      setUploadError(err instanceof Error ? `Image upload failed: ${err.message}` : 'Image upload failed.')
+    } finally {
+      setUploading((n) => n - 1)
+    }
+  }
+
   const handlePaste = async (e: React.ClipboardEvent, onImageProcessed: (base64: string) => void) => {
     const items = e.clipboardData?.items
     if (!items) return
@@ -181,12 +203,7 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
         const file = items[i].getAsFile()
         if (file) {
           e.preventDefault()
-          try {
-            const base64 = await processImageFile(file)
-            onImageProcessed(base64)
-          } catch (err) {
-            console.error('Failed to process pasted image:', err)
-          }
+          await uploadFile(file, onImageProcessed)
         }
       }
     }
@@ -194,14 +211,8 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>, onImageProcessed: (base64: string) => void) => {
     const file = e.target.files?.[0]
-    if (file) {
-      try {
-        const base64 = await processImageFile(file)
-        onImageProcessed(base64)
-      } catch (err) {
-        console.error('Failed to process uploaded image:', err)
-      }
-    }
+    if (file) await uploadFile(file, onImageProcessed)
+    e.target.value = ''
   }
 
   const moveQuestion = (index: number, direction: -1 | 1) => {
@@ -254,6 +265,10 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
       errs.push('Scheduled end must be after scheduled start.')
     }
     if (questions.length === 0) errs.push('At least one question is required.')
+    if (uploading > 0) errs.push('Wait for image uploads to finish.')
+    if (questionsPerAttempt !== '' && (questionsPerAttempt < 1 || questionsPerAttempt > questions.length)) {
+      errs.push(`Questions per student must be between 1 and ${questions.length}.`)
+    }
     questions.forEach((q, i) => {
       if (!q.text.trim()) errs.push(`Question ${i + 1}: scenario text is required.`)
       if ((q.marks ?? 1) < 1) errs.push(`Question ${i + 1}: marks must be at least 1.`)
@@ -297,6 +312,9 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
       scheduledEnd: new Date(scheduledEnd).toISOString(),
       allowMultipleAttempts,
       enableAIProctoring,
+      shuffleQuestions,
+      shuffleOptions,
+      questionsPerAttempt: questionsPerAttempt === '' ? null : questionsPerAttempt,
       questions: questions.map((q) => {
         if (q.type === 'mcq') {
           return {
@@ -326,7 +344,12 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
         }
       }),
     }
-    onSave(test)
+    // Show server-side problems (e.g. code already taken) instead of failing silently.
+    Promise.resolve(onSave(test)).catch((err) => {
+      setErrors([err instanceof Error ? err.message : 'Could not save the test.'])
+      setShake(true)
+      setTimeout(() => setShake(false), 500)
+    })
   }
 
   return (
@@ -463,6 +486,58 @@ export function MCQBuilder({ editingTest, onSave, onCancel }: MCQBuilderProps) {
             Enable AI Proctoring (Webcam camera monitoring, gaze tracking, cell phone detection)
           </label>
         </div>
+        <div className="mt-4 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+          <p className="mb-2 text-sm font-semibold text-slate-700 dark:text-slate-300">Make every paper different</p>
+          <div className="flex items-center gap-2">
+            <input
+              id="shuffleQuestions"
+              type="checkbox"
+              checked={shuffleQuestions}
+              onChange={(e) => setShuffleQuestions(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-600 dark:bg-slate-800"
+            />
+            <label htmlFor="shuffleQuestions" className="text-sm text-slate-700 dark:text-slate-300 select-none">
+              Shuffle question order for each student
+            </label>
+          </div>
+          <div className="mt-2 flex items-center gap-2">
+            <input
+              id="shuffleOptions"
+              type="checkbox"
+              checked={shuffleOptions}
+              onChange={(e) => setShuffleOptions(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-600 dark:bg-slate-800"
+            />
+            <label htmlFor="shuffleOptions" className="text-sm text-slate-700 dark:text-slate-300 select-none">
+              Shuffle answer options (A–D) for each student
+            </label>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <label htmlFor="questionsPerAttempt" className="text-sm text-slate-700 dark:text-slate-300">
+              Questions per student (random draw from this test):
+            </label>
+            <input
+              id="questionsPerAttempt"
+              type="number"
+              min={1}
+              max={questions.length}
+              placeholder={`All ${questions.length}`}
+              value={questionsPerAttempt}
+              onChange={(e) => setQuestionsPerAttempt(e.target.value === '' ? '' : Number(e.target.value))}
+              className="w-28 rounded-lg border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-600 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+          {questionsPerAttempt !== '' && (
+            <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
+              Each student gets {questionsPerAttempt} random questions. Keep marks equal across questions so papers are equally hard to score on.
+            </p>
+          )}
+        </div>
+        {(uploading > 0 || uploadError) && (
+          <p className={`mt-2 text-xs ${uploadError ? 'text-red-500' : 'text-slate-500'}`}>
+            {uploadError || `Uploading ${uploading} image${uploading > 1 ? 's' : ''}…`}
+          </p>
+        )}
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
           Students can only start the test between these scheduled times. {allowMultipleAttempts ? 'Multiple attempts are permitted.' : 'Only one attempt is permitted.'} {enableAIProctoring ? 'Webcam monitoring & AI analysis is enabled.' : 'Camera monitoring is disabled; integrity tracks only tab shifts and copy-paste.'}
         </p>

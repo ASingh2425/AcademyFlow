@@ -1,20 +1,30 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { AppHeader } from './components/AppHeader'
 import { AdminProvider, useAdmin } from './context/AdminContext'
 import { StudentProvider, useStudent } from './context/StudentContext'
-import { api } from './lib/api'
+import { api, ApiError } from './lib/api'
 import { loadDarkMode, saveDarkMode } from './lib/storage'
-import { calculateScore, getTotalMarks } from './lib/scoring'
 import { generateId } from './lib/storage'
 import type { ExamAttempt, ExamSession, Submission, Test } from './types'
-import { AdminDashboard } from './views/AdminDashboard'
-import { AdminLoginView } from './views/AdminLoginView'
-import { ExamView } from './views/ExamView'
 import { HomeView } from './views/HomeView'
-import { MCQBuilder } from './views/MCQBuilder'
-import { ResultsView } from './views/ResultsView'
 import { StudentTestView } from './views/StudentTestView'
+
+// Split by audience: students never download the Creator Studio, and the exam
+// screen (camera + AI models) loads only when an exam starts.
+const AdminDashboard = lazy(() => import('./views/AdminDashboard').then((m) => ({ default: m.AdminDashboard })))
+const AdminLoginView = lazy(() => import('./views/AdminLoginView').then((m) => ({ default: m.AdminLoginView })))
+const MCQBuilder = lazy(() => import('./views/MCQBuilder').then((m) => ({ default: m.MCQBuilder })))
+const ExamView = lazy(() => import('./views/ExamView').then((m) => ({ default: m.ExamView })))
+const ResultsView = lazy(() => import('./views/ResultsView').then((m) => ({ default: m.ResultsView })))
+
+function PageSpinner() {
+  return (
+    <div className="flex min-h-[50vh] items-center justify-center">
+      <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-500" />
+    </div>
+  )
+}
 
 // ─── Dark mode hook with cross-tab sync ──────────────────────────────────────
 
@@ -45,7 +55,7 @@ function useDarkMode() {
 
 function AdminApp() {
   const { darkMode, toggleDark } = useDarkMode()
-  const { isAdmin } = useAdmin()
+  const { isAdmin, checking } = useAdmin()
   const [tests, setTests] = useState<Test[]>([])
   const [submissions, setSubmissions] = useState<Submission[]>([])
   const [loading, setLoading] = useState(true)
@@ -65,6 +75,14 @@ function AdminApp() {
     refresh().finally(() => setLoading(false))
   }, [refresh, isAdmin])
 
+  if (checking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-500" />
+      </div>
+    )
+  }
+
   // Render login screen if not authenticated
   if (!isAdmin) {
     return <AdminLoginView />
@@ -78,7 +96,7 @@ function AdminApp() {
   }
 
   const handleDeleteTest = async (testId: string) => {
-    if (!confirm('Delete this test? All its submissions will remain but become orphaned.')) return
+    if (!confirm('Delete this test? Its submissions stay in your Submissions tab.')) return
     await api.deleteTest(testId)
     await refresh()
   }
@@ -198,46 +216,43 @@ function StudentApp() {
       startedAt: new Date(attempt.startedAt).getTime(),
       expiresAt: new Date(attempt.expiresAt).getTime(),
       proctorEvents: attempt.proctorEvents,
+      infractions: attempt.infractions ?? 0,
+      lockoutUntil: attempt.lockoutUntil ? new Date(attempt.lockoutUntil).getTime() : null,
     })
     setPhase('exam')
   }
 
+  const showResults = useCallback((submission: Submission) => {
+    setActiveSubmission(submission)
+    setExamSession(null)
+    setPhase('results')
+  }, [])
+
   const handleSubmitExam = useCallback(
     async (session: ExamSession) => {
       if (!activeTest) return
-      const durationSeconds = Math.floor((Date.now() - session.startedAt) / 1000)
-      const score = calculateScore(activeTest.questions, session.answers)
-      const totalMarks = getTotalMarks(activeTest.questions)
-
-      try {
-        const submission = await api.saveSubmission({
-          attemptId: session.attemptId,
-          testId: activeTest.id,
-          testTitle: activeTest.title,
-          studentId: session.studentId,
-          candidateName: session.candidateName,
-          registrationNumber: session.registrationNumber,
-          email: session.email,
-          answers: session.answers,
-          score,
-          totalQuestions: activeTest.questions.length,
-          totalMarks,
-          durationSeconds,
-          submittedAt: new Date().toISOString(),
-          proctorEvents: session.proctorEvents,
-          active: true,
-        })
-        setActiveSubmission(submission)
-        setExamSession(null)
-        setPhase('results')
-      } catch (e) {
-        alert(e instanceof Error ? e.message : 'Submission failed.')
-        navigate(`/test/${testId}`)
-        setPhase('gate')
-        setExamSession(null)
+      // Retry a few times: a dropped connection at the final second must not lose
+      // the exam. The server treats repeated submits of one attempt as the same.
+      let lastError: unknown
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          showResults(await api.submitAttempt(session))
+          return
+        } catch (e) {
+          lastError = e
+          if (e instanceof ApiError && e.status < 500 && e.status !== 429) break
+          await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)))
+        }
       }
+      alert(
+        `${lastError instanceof Error ? lastError.message : 'Submission failed.'}\n\n` +
+        'Your answers are saved on the server and will be submitted automatically when time runs out.'
+      )
+      navigate(`/test/${testId}`)
+      setPhase('gate')
+      setExamSession(null)
     },
-    [activeTest, navigate, testId]
+    [activeTest, navigate, testId, showResults]
   )
 
   const handleViewResults = (submission: Submission, test: Test) => {
@@ -270,6 +285,7 @@ function StudentApp() {
             session={examSession}
             onUpdateSession={setExamSession}
             onSubmit={handleSubmitExam}
+            onServerSubmitted={showResults}
           />
         )}
         {phase === 'results' && activeSubmission && activeTest && (
@@ -310,12 +326,14 @@ export default function App() {
     <BrowserRouter>
       <AdminProvider>
         <StudentProvider>
-          <Routes>
-            <Route path="/" element={<HomeApp />} />
-            <Route path="/admin" element={<AdminApp />} />
-            <Route path="/test/:testId" element={<StudentApp />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <Suspense fallback={<PageSpinner />}>
+            <Routes>
+              <Route path="/" element={<HomeApp />} />
+              <Route path="/admin" element={<AdminApp />} />
+              <Route path="/test/:testId" element={<StudentApp />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </StudentProvider>
       </AdminProvider>
     </BrowserRouter>

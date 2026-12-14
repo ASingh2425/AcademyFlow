@@ -53,7 +53,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
         setTest(t)
         if (student) {
           const [subs, attempt] = await Promise.all([
-            api.getStudentSubmissions({ testId, studentId: student.id }),
+            api.getStudentSubmissions({ testId: t.id }),
             api.getAttempt(t.id),
           ])
           if (!cancelled) {
@@ -129,7 +129,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
           </div>
           <div className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/50">
             <FileQuestion className="h-4 w-4 text-slate-400" />
-            <span className="text-sm">{test.questions.length} questions</span>
+            <span className="text-sm">{test.questionCount ?? test.questions.length} questions</span>
           </div>
         </div>
 
@@ -161,7 +161,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
               <p className="font-semibold">You have already completed this test.</p>
             </div>
             <p className="mt-1 text-sm text-emerald-700 dark:text-emerald-400">
-              Score: {existingSubmission.score}/{existingSubmission.totalQuestions} — only one attempt
+              Score: {existingSubmission.score}/{existingSubmission.totalMarks ?? existingSubmission.totalQuestions} — only one attempt
               is permitted.
             </p>
             <button
@@ -193,12 +193,14 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
 
       <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)} title="Exam Readiness Check" wide>
         <ExamPreflight
+          requireCamera={test.enableAIProctoring !== false}
           apiBaseUrl={(import.meta.env.VITE_API_URL as string) || '/api'}
           onEnter={async () => {
             const attempt = existingAttempt ?? await api.startAttempt(test.id)
             setExistingAttempt(attempt)
             setConfirmOpen(false)
-            onStartTest(test, attempt)
+            // The question paper only arrives with a server-issued attempt.
+            onStartTest(attempt.paper ?? test, attempt)
           }}
         />
       </Modal>

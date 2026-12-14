@@ -1,19 +1,13 @@
-import { MongoClient } from 'mongodb'
+// Connectivity check: prints document counts per collection (never the data itself).
+import { closeStore, COLLECTIONS, connectStore, db } from '../server/store.mjs'
 
-const uri = process.env.MONGODB_URI || 'mongodb://localhost:27017'
-const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 })
-
-;(async () => {
-  try {
-    await client.connect()
-    const db = client.db('academyflow')
-    const doc = await db.collection('store').findOne({ _id: 'main' })
-    console.log('connected: true')
-    console.log('store doc found:', !!doc)
-    console.log(doc)
-    await client.close()
-  } catch (err) {
-    console.error('error:', err.message)
-    process.exit(1)
-  }
-})()
+try {
+  const kind = await connectStore()
+  console.log(`connected: ${kind}`)
+  for (const name of COLLECTIONS) console.log(`${name}: ${await db[name].countDocuments()}`)
+} catch (error) {
+  console.error('error:', error.message)
+  process.exitCode = 1
+} finally {
+  await closeStore()
+}

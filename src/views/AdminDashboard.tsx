@@ -151,10 +151,26 @@ export function AdminDashboard({
   }, [tab, loadStudents])
 
   const handleDeleteStudent = async (studentId: string) => {
-    if (!confirm('Delete this student and all their submissions?')) return
-    await api.deleteStudent(studentId)
+    if (!confirm("Remove this student's attempts and submissions from your tests? Their account stays, so they can still take other instructors' tests.")) return
+    await api.removeStudentFromMyTests(studentId)
     await loadStudents()
     onRefresh()
+  }
+
+  const [grantEmail, setGrantEmail] = useState('')
+  const [grantMinutes, setGrantMinutes] = useState(15)
+  const [grantMessage, setGrantMessage] = useState('')
+  const handleGrantByEmail = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setGrantMessage('')
+    try {
+      const updated = await api.grantExtraTimeByEmail(grantEmail.trim(), grantMinutes)
+      setStudents((current) => [...current.filter((s) => s.id !== updated.id), updated])
+      setGrantMessage(`${updated.fullName} now gets +${updated.extraTimeMinutes} min on your tests.`)
+      setGrantEmail('')
+    } catch (err) {
+      setGrantMessage(err instanceof Error ? err.message : 'Could not grant extra time.')
+    }
   }
 
   const handleExtraTime = async (student: Student, minutes: number) => {
@@ -169,8 +185,7 @@ export function AdminDashboard({
   }
 
   const handleLogout = async () => {
-    await api.adminLogout()
-    logout()
+    await logout()
   }
 
   const copyLink = async (testId: string) => {
@@ -629,7 +644,7 @@ export function AdminDashboard({
         <div>
           <div className="mb-4 flex items-center justify-between">
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              {students.length} registered student{students.length !== 1 ? 's' : ''}
+              {students.length} student{students.length !== 1 ? 's' : ''} on your tests
             </p>
             <button
               type="button"
@@ -639,6 +654,42 @@ export function AdminDashboard({
               Refresh
             </button>
           </div>
+          <form
+            onSubmit={handleGrantByEmail}
+            className="mb-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+          >
+            <div className="min-w-[220px] flex-1">
+              <label htmlFor="grant-email" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                Grant extra time before the exam (student's email)
+              </label>
+              <input
+                id="grant-email"
+                type="email"
+                required
+                value={grantEmail}
+                onChange={(e) => setGrantEmail(e.target.value)}
+                placeholder="student@school.edu"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800 dark:text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="grant-minutes" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">Minutes</label>
+              <input
+                id="grant-minutes"
+                type="number"
+                min={0}
+                max={240}
+                step={5}
+                value={grantMinutes}
+                onChange={(e) => setGrantMinutes(Number(e.target.value))}
+                className="w-24 rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-slate-600 dark:bg-slate-800 dark:text-white"
+              />
+            </div>
+            <button type="submit" className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-600">
+              Grant
+            </button>
+            {grantMessage && <p className="w-full text-xs text-slate-600 dark:text-slate-400">{grantMessage}</p>}
+          </form>
           {studentsLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 5 }).map((_, i) => (
@@ -647,7 +698,7 @@ export function AdminDashboard({
             </div>
           ) : students.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-300 p-12 text-center dark:border-slate-700">
-              <p className="text-slate-500 dark:text-slate-400">No students registered yet.</p>
+              <p className="text-slate-500 dark:text-slate-400">No students have taken your tests yet.</p>
             </div>
           ) : (
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
@@ -726,7 +777,7 @@ export function AdminDashboard({
                             className="flex items-center gap-1 text-sm text-red-500 hover:underline"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            Delete
+                            Remove
                           </button>
                         </td>
                       </tr>

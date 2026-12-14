@@ -1,39 +1,47 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react'
-
-const ADMIN_TOKEN_KEY = 'academyflow_admin_token'
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { api } from '../lib/api'
+import type { Instructor } from '../types'
 
 interface AdminContextValue {
-  token: string | null
-  login: (token: string) => void
-  logout: () => void
+  instructor: Instructor | null
+  checking: boolean
+  login: (instructor: Instructor) => void
+  logout: () => Promise<void>
   isAdmin: boolean
 }
 
 const AdminContext = createContext<AdminContextValue | null>(null)
 
-function loadToken(): string | null {
-  try {
-    return sessionStorage.getItem(ADMIN_TOKEN_KEY)
-  } catch {
-    return null
-  }
-}
-
 export function AdminProvider({ children }: { children: ReactNode }) {
-  const [token, setToken] = useState<string | null>(loadToken)
+  const [instructor, setInstructor] = useState<Instructor | null>(null)
+  const [checking, setChecking] = useState(true)
 
-  const login = useCallback((t: string) => {
-    setToken(t)
-    sessionStorage.setItem(ADMIN_TOKEN_KEY, t)
+  // The session lives in an httpOnly cookie; ask the API who we are.
+  useEffect(() => {
+    if (!window.location.pathname.startsWith('/admin')) {
+      setChecking(false)
+      return
+    }
+    api.instructorMe()
+      .then((res) => setInstructor(res.instructor))
+      .catch(() => setInstructor(null))
+      .finally(() => setChecking(false))
   }, [])
 
-  const logout = useCallback(() => {
-    setToken(null)
-    sessionStorage.removeItem(ADMIN_TOKEN_KEY)
+  useEffect(() => {
+    const expire = () => setInstructor(null)
+    window.addEventListener('academyflow:instructor-session-expired', expire)
+    return () => window.removeEventListener('academyflow:instructor-session-expired', expire)
+  }, [])
+
+  const login = useCallback((value: Instructor) => setInstructor(value), [])
+  const logout = useCallback(async () => {
+    await api.instructorLogout().catch(() => undefined)
+    setInstructor(null)
   }, [])
 
   return (
-    <AdminContext.Provider value={{ token, login, logout, isAdmin: !!token }}>
+    <AdminContext.Provider value={{ instructor, checking, login, logout, isAdmin: !!instructor }}>
       {children}
     </AdminContext.Provider>
   )

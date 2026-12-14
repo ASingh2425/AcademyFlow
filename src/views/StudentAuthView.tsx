@@ -59,9 +59,6 @@ export function StudentAuthView({ onAuthenticated }: StudentAuthViewProps) {
         setInfo(res.message || 'Please verify your email.')
         if (res.devCode) setDevCode(res.devCode)
         setMode('verify')
-      } else if (res.student) {
-        setStudent(res.student)
-        onAuthenticated()
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Login failed.')
