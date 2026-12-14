@@ -9,7 +9,7 @@ import { useProctoring } from '../hooks/useProctoring'
 import { api } from '../lib/api'
 import { formatTimeRemaining } from '../lib/scoring'
 import type { Dispatch, SetStateAction } from 'react'
-import type { ExamSession, ProctorEvent, Test } from '../types'
+import type { ExamSession, ProctorEvent, Submission, Test } from '../types'
 
 const LABELS = ['A', 'B', 'C', 'D'] as const
 
@@ -18,9 +18,11 @@ interface ExamViewProps {
   session: ExamSession
   onUpdateSession: Dispatch<SetStateAction<ExamSession | null>>
   onSubmit: (session: ExamSession) => void
+  /** Called when the server submitted the attempt itself (e.g. 3rd suspension). */
+  onServerSubmitted: (submission: Submission) => void
 }
 
-export function ExamView({ test, session, onUpdateSession, onSubmit }: ExamViewProps) {
+export function ExamView({ test, session, onUpdateSession, onSubmit, onServerSubmitted }: ExamViewProps) {
   const [remaining, setRemaining] = useState(
     Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000))
   )
@@ -40,8 +42,13 @@ export function ExamView({ test, session, onUpdateSession, onSubmit }: ExamViewP
     return () => document.removeEventListener('fullscreenchange', handleFsChange)
   }, [])
 
-  const [lockoutCount, setLockoutCount] = useState(0)
-  const [lockoutUntil, setLockoutUntil] = useState<number | null>(null)
+  // Lockout state comes from the server, so reloading the page doesn't reset it.
+  const [lockoutCount, setLockoutCount] = useState(session.infractions ?? 0)
+  const [lockoutUntil, setLockoutUntil] = useState<number | null>(
+    session.lockoutUntil && session.lockoutUntil > Date.now() ? session.lockoutUntil : null
+  )
+  const lockoutUntilRef = useRef(lockoutUntil)
+  lockoutUntilRef.current = lockoutUntil
   const [lockoutTimeLeft, setLockoutTimeLeft] = useState(0)
 
   useEffect(() => {
@@ -97,31 +104,33 @@ export function ExamView({ test, session, onUpdateSession, onSubmit }: ExamViewP
   }, [onSubmit])
 
   const handleLockout = useCallback((reason: string) => {
-    setLockoutUntil((current) => {
-      if (current && Date.now() < current) return current
-      
-      let nextCount = 0
-      setLockoutCount((prev) => {
-        nextCount = prev + 1
-        if (nextCount >= 3) {
-          addProctorEvent({
-            timestamp: new Date().toISOString(),
-            message: `AUTO-SUBMIT: Multiple suspensions limit reached (3 infractions). Last trigger: ${reason}`,
-          })
-          submitOnce(latestSessionRef.current)
-        } else {
-          addProctorEvent({
-            timestamp: new Date().toISOString(),
-            message: `SUSPENSION ACTIVE: 3-minute cooldown (Infraction #${nextCount}). Trigger: ${reason}`,
-          })
+    if (submittedRef.current) return
+    if (lockoutUntilRef.current && Date.now() < lockoutUntilRef.current) return
+    // Show the lockout immediately; the server decides the real count and end time.
+    const provisional = Date.now() + 180 * 1000
+    lockoutUntilRef.current = provisional
+    setLockoutUntil(provisional)
+    api.reportInfraction(latestSessionRef.current.attemptId, reason)
+      .then((result) => {
+        if (result.autoSubmitted && result.submission) {
+          submittedRef.current = true
+          onServerSubmitted(result.submission)
+          return
         }
-        return nextCount
+        setLockoutCount(result.infractions)
+        const until = result.lockoutUntil ? new Date(result.lockoutUntil).getTime() : null
+        lockoutUntilRef.current = until
+        setLockoutUntil(until)
+        addProctorEvent({
+          timestamp: new Date().toISOString(),
+          message: `SUSPENSION ACTIVE: 3-minute cooldown (Infraction #${result.infractions}). Trigger: ${reason}`,
+        })
       })
-
-      if (nextCount >= 3) return null
-      return Date.now() + 180 * 1000
-    })
-  }, [addProctorEvent, submitOnce])
+      .catch(() => {
+        // Offline: keep the local lockout; the event is still in the autosaved log.
+        addProctorEvent({ timestamp: new Date().toISOString(), message: `SUSPENSION (offline): ${reason}` })
+      })
+  }, [addProctorEvent, onServerSubmitted])
 
   useProctoring(true, addProctorEvent, handleLockout)
 

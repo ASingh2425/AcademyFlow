@@ -53,7 +53,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
         setTest(t)
         if (student) {
           const [subs, attempt] = await Promise.all([
-            api.getStudentSubmissions({ testId, studentId: student.id }),
+            api.getStudentSubmissions({ testId: t.id }),
             api.getAttempt(t.id),
           ])
           if (!cancelled) {

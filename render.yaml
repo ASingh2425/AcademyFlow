@@ -10,14 +10,16 @@ services:
         value: production
       - key: API_PORT
         value: 3001
-      - key: ADMIN_PASSWORD
-        sync: false   # Set this manually in the Render dashboard (12+ chars)
+      - key: TRUST_PROXY_HOPS
+        value: 2      # Netlify proxy + Render load balancer, so rate limits see real student IPs
+      - key: INSTRUCTOR_SIGNUP
+        value: open   # or "closed" to allow only existing instructor accounts
       - key: TOKEN_SECRET
-        generateValue: true   # Signs session tokens; separate from the admin password
+        generateValue: true   # Signs session cookies
       - key: MONGODB_URI
         sync: false   # Required in production
       - key: ALLOWED_ORIGIN
-        sync: false   # Your Netlify URL
+        sync: false   # Your Netlify URL (only needed for direct, non-proxied access)
       - key: PISTON_URL
         sync: false   # Your sandboxed Piston instance, e.g. https://piston.internal/api/v2/execute
       - key: PISTON_API_KEY

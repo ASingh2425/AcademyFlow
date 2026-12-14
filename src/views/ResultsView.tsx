@@ -16,12 +16,16 @@ export function ResultsView({ submission, test, isAdmin, onDone }: ResultsViewPr
   const [logOpen, setLogOpen] = useState(false)
   const pristine = submission.proctorEvents.length === 0
   const totalMarks = submission.totalMarks ?? getTotalMarks(test.questions)
-  const reviewQuestions = submission.correctAnswers
-    ? test.questions.map((question, index) => ({
-        ...question,
-        correctIndex: submission.correctAnswers?.[index] ?? -1,
-      }))
-    : test.questions
+  // Answers are stored in the instructor's original order. With question pools,
+  // only review the questions this student was actually shown.
+  const presented = submission.presentedQuestions ?? test.questions.map((_, index) => index)
+  const reviewQuestions = presented
+    .filter((index) => test.questions[index])
+    .map((index) => ({
+      ...test.questions[index],
+      correctIndex: submission.correctAnswers?.[index] ?? test.questions[index].correctIndex ?? -1,
+    }))
+  const reviewAnswers = presented.filter((index) => test.questions[index]).map((index) => submission.answers[index] ?? null)
 
   return (
     <div className="animate-fade-in mx-auto max-w-4xl px-4 py-8 sm:px-6">
@@ -95,7 +99,7 @@ export function ResultsView({ submission, test, isAdmin, onDone }: ResultsViewPr
           Verification Sheet
         </h3>
         {submission.correctAnswers || isAdmin ? (
-          <QuestionReview questions={reviewQuestions} answers={submission.answers} />
+          <QuestionReview questions={reviewQuestions} answers={reviewAnswers} />
         ) : (
           <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 text-sm text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/30 dark:text-indigo-300">
             Correct answers will be available after the assessment window closes.

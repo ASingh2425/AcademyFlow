@@ -1,19 +1,23 @@
 import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react'
+import { api } from '../lib/api'
 import type { Student } from '../types'
 
-const SESSION_KEY = 'academyflow_student_session'
+// Only the (non-secret) profile is cached for instant rendering; the session
+// itself is an httpOnly cookie and is re-checked with the API on load.
+const PROFILE_KEY = 'academyflow_student_profile'
 
 interface StudentContextValue {
   student: Student | null
   setStudent: (student: Student | null) => void
-  logout: () => void
+  logout: () => Promise<void>
 }
 
 const StudentContext = createContext<StudentContextValue | null>(null)
 
-function loadSession(): Student | null {
+function loadProfile(): Student | null {
   try {
-    const raw = localStorage.getItem(SESSION_KEY)
+    localStorage.removeItem('academyflow_student_session') // legacy token storage
+    const raw = localStorage.getItem(PROFILE_KEY)
     return raw ? (JSON.parse(raw) as Student) : null
   } catch {
     return null
@@ -21,21 +25,37 @@ function loadSession(): Student | null {
 }
 
 export function StudentProvider({ children }: { children: ReactNode }) {
-  const [student, setStudentState] = useState<Student | null>(loadSession)
+  const [student, setStudentState] = useState<Student | null>(loadProfile)
 
   const setStudent = useCallback((s: Student | null) => {
     setStudentState(s)
-    if (s) localStorage.setItem(SESSION_KEY, JSON.stringify(s))
-    else localStorage.removeItem(SESSION_KEY)
+    try {
+      if (s) localStorage.setItem(PROFILE_KEY, JSON.stringify(s))
+      else localStorage.removeItem(PROFILE_KEY)
+    } catch {
+      // storage unavailable (private mode); the cookie session still works
+    }
   }, [])
-
-  const logout = useCallback(() => setStudent(null), [setStudent])
 
   useEffect(() => {
-    const expireSession = () => setStudentState(null)
+    if (!student) return
+    api.studentMe()
+      .then((res) => setStudent(res.student))
+      .catch(() => setStudent(null))
+    // Run once on load to confirm the cached profile still has a live session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const logout = useCallback(async () => {
+    await api.studentLogout().catch(() => undefined)
+    setStudent(null)
+  }, [setStudent])
+
+  useEffect(() => {
+    const expireSession = () => setStudent(null)
     window.addEventListener('academyflow:student-session-expired', expireSession)
     return () => window.removeEventListener('academyflow:student-session-expired', expireSession)
-  }, [])
+  }, [setStudent])
 
   return (
     <StudentContext.Provider value={{ student, setStudent, logout }}>

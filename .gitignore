@@ -31,3 +31,5 @@ server/data.json
 
 # Local scratch files
 query
+server/data.local.json
+server/data.local.json.tmp

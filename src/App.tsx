@@ -3,9 +3,8 @@ import { BrowserRouter, Navigate, Route, Routes, useNavigate, useParams } from '
 import { AppHeader } from './components/AppHeader'
 import { AdminProvider, useAdmin } from './context/AdminContext'
 import { StudentProvider, useStudent } from './context/StudentContext'
-import { api } from './lib/api'
+import { api, ApiError } from './lib/api'
 import { loadDarkMode, saveDarkMode } from './lib/storage'
-import { calculateScore, getTotalMarks } from './lib/scoring'
 import { generateId } from './lib/storage'
 import type { ExamAttempt, ExamSession, Submission, Test } from './types'
 import { AdminDashboard } from './views/AdminDashboard'
@@ -45,7 +44,7 @@ function useDarkMode() {
 
 function AdminApp() {
   const { darkMode, toggleDark } = useDarkMode()
-  const { isAdmin } = useAdmin()
+  const { isAdmin, checking } = useAdmin()
   const [tests, setTests] = useState<Test[]>([])
   const [submissions, setSubmissions] = useState<Submission[]>([])
   const [loading, setLoading] = useState(true)
@@ -65,6 +64,14 @@ function AdminApp() {
     refresh().finally(() => setLoading(false))
   }, [refresh, isAdmin])
 
+  if (checking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-500" />
+      </div>
+    )
+  }
+
   // Render login screen if not authenticated
   if (!isAdmin) {
     return <AdminLoginView />
@@ -78,7 +85,7 @@ function AdminApp() {
   }
 
   const handleDeleteTest = async (testId: string) => {
-    if (!confirm('Delete this test? All its submissions will remain but become orphaned.')) return
+    if (!confirm('Delete this test? Its submissions stay in your Submissions tab.')) return
     await api.deleteTest(testId)
     await refresh()
   }
@@ -198,46 +205,43 @@ function StudentApp() {
       startedAt: new Date(attempt.startedAt).getTime(),
       expiresAt: new Date(attempt.expiresAt).getTime(),
       proctorEvents: attempt.proctorEvents,
+      infractions: attempt.infractions ?? 0,
+      lockoutUntil: attempt.lockoutUntil ? new Date(attempt.lockoutUntil).getTime() : null,
     })
     setPhase('exam')
   }
 
+  const showResults = useCallback((submission: Submission) => {
+    setActiveSubmission(submission)
+    setExamSession(null)
+    setPhase('results')
+  }, [])
+
   const handleSubmitExam = useCallback(
     async (session: ExamSession) => {
       if (!activeTest) return
-      const durationSeconds = Math.floor((Date.now() - session.startedAt) / 1000)
-      const score = calculateScore(activeTest.questions, session.answers)
-      const totalMarks = getTotalMarks(activeTest.questions)
-
-      try {
-        const submission = await api.saveSubmission({
-          attemptId: session.attemptId,
-          testId: activeTest.id,
-          testTitle: activeTest.title,
-          studentId: session.studentId,
-          candidateName: session.candidateName,
-          registrationNumber: session.registrationNumber,
-          email: session.email,
-          answers: session.answers,
-          score,
-          totalQuestions: activeTest.questions.length,
-          totalMarks,
-          durationSeconds,
-          submittedAt: new Date().toISOString(),
-          proctorEvents: session.proctorEvents,
-          active: true,
-        })
-        setActiveSubmission(submission)
-        setExamSession(null)
-        setPhase('results')
-      } catch (e) {
-        alert(e instanceof Error ? e.message : 'Submission failed.')
-        navigate(`/test/${testId}`)
-        setPhase('gate')
-        setExamSession(null)
+      // Retry a few times: a dropped connection at the final second must not lose
+      // the exam. The server treats repeated submits of one attempt as the same.
+      let lastError: unknown
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          showResults(await api.submitAttempt(session))
+          return
+        } catch (e) {
+          lastError = e
+          if (e instanceof ApiError && e.status < 500 && e.status !== 429) break
+          await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)))
+        }
       }
+      alert(
+        `${lastError instanceof Error ? lastError.message : 'Submission failed.'}\n\n` +
+        'Your answers are saved on the server and will be submitted automatically when time runs out.'
+      )
+      navigate(`/test/${testId}`)
+      setPhase('gate')
+      setExamSession(null)
     },
-    [activeTest, navigate, testId]
+    [activeTest, navigate, testId, showResults]
   )
 
   const handleViewResults = (submission: Submission, test: Test) => {
@@ -270,6 +274,7 @@ function StudentApp() {
             session={examSession}
             onUpdateSession={setExamSession}
             onSubmit={handleSubmitExam}
+            onServerSubmitted={showResults}
           />
         )}
         {phase === 'results' && activeSubmission && activeTest && (
