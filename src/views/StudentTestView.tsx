@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react'
 import { ExamPreflight } from '../components/ExamPreflight'
 import { Modal } from '../components/Modal'
 import { useStudent } from '../context/StudentContext'
-import { api } from '../lib/api'
+import { api, API_BASE } from '../lib/api'
 import {
   formatScheduleRange,
   getScheduleMessage,
@@ -194,7 +194,7 @@ export function StudentTestView({ testId, onStartTest, onViewResults }: StudentT
       <Modal open={confirmOpen} onClose={() => setConfirmOpen(false)} title="Exam Readiness Check" wide>
         <ExamPreflight
           requireCamera={test.enableAIProctoring !== false}
-          apiBaseUrl={(import.meta.env.VITE_API_URL as string) || '/api'}
+          apiBaseUrl={API_BASE}
           onEnter={async () => {
             const attempt = existingAttempt ?? await api.startAttempt(test.id)
             setExistingAttempt(attempt)

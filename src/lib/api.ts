@@ -3,9 +3,12 @@ import type {
 } from '../types'
 
 // Sessions are httpOnly cookies set by the API, so the frontend never holds a
-// token that an injected script could steal. The API must be same-site: in
-// dev Vite proxies /api, in production Netlify proxies /api (see netlify.toml).
-const BASE = (import.meta.env.VITE_API_URL as string) || '/api'
+// token that an injected script could steal. The API is always reached on the
+// same site: in dev Vite proxies /api, in production Netlify proxies /api
+// (see netlify.toml). A VITE_API_URL left over from older setups is ignored on
+// purpose: calling the API domain directly breaks cookies and the CSP.
+export const API_BASE = '/api'
+const BASE = API_BASE
 
 export class ApiError extends Error {
   status: number
