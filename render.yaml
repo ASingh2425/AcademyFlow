@@ -20,6 +20,10 @@ services:
         sync: false   # Required in production
       - key: ALLOWED_ORIGIN
         sync: false   # Your Netlify URL (only needed for direct, non-proxied access)
+      - key: BREVO_API_KEY
+        sync: false   # Email over HTTPS (Render free blocks SMTP ports)
+      - key: EMAIL_FROM
+        sync: false   # e.g. AcademyFlow <you@gmail.com>, verified in Brevo
       - key: PISTON_URL
         sync: false   # Your sandboxed Piston instance, e.g. https://piston.internal/api/v2/execute
       - key: PISTON_API_KEY
